@@ -1,0 +1,67 @@
+# Arduino/IDE files
+*.hex
+*.eep
+*.elf
+*.map
+build/
+.build/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+*.egg-info/
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+*.log
+logs/
+tmp/
+*.tmp
+
+# EEPROM backups
+*.eeprom
+eeprom_backup_*.bin
+
+# Sensitive data
+secrets.h
+credentials.h
+*.key
+*.pem
+
+# Build artifacts
+*.o
+*.a
+*.d
+
+# Documentation build
+docs/_build/
+
+# System files
+Thumbs.db
+.directory
+
+# Temporary test files
+test_*.txt
+debug_*.txt
+
+# Claude Code
+.claude/
+
+# Compiled binaries
+*.bin
+*.out

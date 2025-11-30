@@ -1,0 +1,19 @@
+[Unit]
+Description=Sentinela Router - DHCP Server e NAT para Arduino
+After=network.target
+Wants=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/cbruno/Arduino/projetos/sentinela/setup-router.sh start
+ExecStop=/home/cbruno/Arduino/projetos/sentinela/setup-router.sh stop
+User=root
+
+[Install]
+WantedBy=multi-user.target
+
+
+
+
+

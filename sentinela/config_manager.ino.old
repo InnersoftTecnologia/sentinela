@@ -1,0 +1,2652 @@
+/*
+ * SENTINELA - Gerenciador de Configuração via Serial + EEPROM
+ * Projeto: Sistema de Monitoramento de Energia
+ * Data: 22 de novembro de 2025
+ *
+ * Este sketch permite configurar via Serial Monitor:
+ * - Rede (DHCP ou IP Estático)
+ * - Contatos WhatsApp (até 5)
+ * - API/Webhook
+ * - Intervalo de Heartbeat
+ *
+ * Todas as configurações são salvas na EEPROM com validação CRC16
+ */
+
+#include <EEPROM.h>
+#include <U8glib.h>
+#include <Ethernet.h>
+#include <EthernetUdp.h>
+#include <SPI.h>
+
+// ============ CONFIGURAÇÕES ============
+
+#define CONFIG_VERSION 1
+#define EEPROM_START_ADDR 0
+#define MAX_CONTACTS 5
+
+// Display ST7920
+U8GLIB_ST7920_128X64_1X u8g(6, 5, 4);  // E=6, RW=5, RS=4
+
+// ============ PINOS DOS SENSORES DE ENERGIA ============
+#define PIN_REDE_CONCESSIONARIA 51      // Sensor: Rede da concessionária (5V = tem energia)
+#define PIN_NOBREAK_SAIDA 53            // Sensor: Saída do nobreak (5V = nobreak fornecendo)
+#define PIN_BATERIA_VOLTAGEM A0         // Sensor: Tensão das baterias (analógico, depois)
+
+// ============ CONFIGURAÇÕES DE DEBOUNCE ============
+#define DEBOUNCE_DELAY 2000             // 2 segundos de debounce (evitar falsos positivos)
+#define SAMPLE_INTERVAL 100             // Ler sensores a cada 100ms
+
+// ============ ESTRUTURAS DE DADOS ============
+
+struct Contact {
+    char phone[12];     // 11 dígitos + null (87991130207)
+    char name[51];      // 50 caracteres + null
+};
+
+struct NetworkConfig {
+    bool useDHCP;       // true = DHCP, false = Estático
+    byte ip[4];
+    byte subnet[4];
+    byte gateway[4];
+    byte dns[4];
+};
+
+struct SentinelaConfig {
+    char magic[5];                  // "SENT" + null
+    uint16_t version;               // Versão da config
+    NetworkConfig network;          // Configuração de rede (17 bytes)
+    Contact contacts[MAX_CONTACTS]; // 5 contatos (315 bytes)
+    char webhookUrl[129];           // URL do webhook/WAHA (128 + null)
+    char apiKey[65];                // Chave da API (64 + null)
+    unsigned long heartbeatInterval; // Intervalo em ms (4 bytes)
+    int8_t timezoneOffset;          // Offset do fuso horário (UTC-3 = -3) (1 byte)
+    char empresaCpfCnpj[19];        // CPF ou CNPJ (18 + null)
+    char empresaNome[101];          // Nome ou Razão Social (100 + null)
+    uint16_t crc;                   // CRC16 para validação
+};
+
+// Configuração global
+SentinelaConfig config;
+bool configLoaded = false;
+bool configChanged = false;
+
+// Variáveis para visualização no display
+bool viewMode = false;        // Modo de visualização ativo
+int viewScreen = 0;           // Tela atual (0-4)
+unsigned long lastViewUpdate = 0;
+const unsigned long VIEW_SCROLL_DELAY = 3000; // 3 segundos por tela
+
+// Variáveis para modo de apresentação
+bool presentationMode = true;  // Modo de apresentação ativo (clínica/Innersoft)
+int presentationScreen = 0;     // 0 = Clínica, 1 = Innersoft
+unsigned long lastPresentationUpdate = 0;
+const unsigned long PRESENTATION_DELAY = 4000; // 4 segundos por tela
+
+// Servidor HTTP
+EthernetServer server(80);
+const char* HTTP_PASSWORD = "sentinel@2560";
+
+// Cliente NTP
+EthernetUDP Udp;
+const int NTP_PACKET_SIZE = 48;
+byte packetBuffer[NTP_PACKET_SIZE];
+// Servidor NTP do Google (IP fixo - mais confiável)
+IPAddress timeServer(216, 239, 35, 0); // time.google.com
+const unsigned int localPort = 8888;
+
+// Variáveis de tempo
+unsigned long epochTime = 0;        // Timestamp Unix atual
+unsigned long lastNTPUpdate = 0;     // Última atualização NTP
+unsigned long lastTimeSync = 0;     // Última sincronização bem-sucedida
+const unsigned long NTP_UPDATE_INTERVAL = 30000; // 30 segundos
+bool ntpSynced = false;
+
+// Variáveis de status de rede
+enum NetworkStatus {
+    NET_DISCONNECTED,  // Sem link físico
+    NET_NO_INTERNET,   // Link OK mas sem internet
+    NET_CONNECTED      // Link OK e internet OK
+};
+NetworkStatus networkStatus = NET_DISCONNECTED;
+unsigned long lastNetworkCheck = 0;
+const unsigned long NETWORK_CHECK_INTERVAL = 30000; // 30 segundos
+bool hasLink = false;
+bool hasInternet = false;
+
+// ============ VARIÁVEIS DE MONITORAMENTO DE ENERGIA ============
+bool redeConcessionariaAtual = false;   // Estado atual da rede
+bool redeConcessionariaAnterior = false; // Estado anterior (para detectar mudanças)
+bool nobreakSaidaAtual = false;         // Estado atual do nobreak
+bool nobreakSaidaAnterior = false;       // Estado anterior (para detectar mudanças)
+
+unsigned long lastRedeChange = 0;        // Timestamp da última mudança na rede
+unsigned long lastNobreakChange = 0;     // Timestamp da última mudança no nobreak
+unsigned long lastSensorRead = 0;        // Última leitura dos sensores
+
+// Contadores de eventos
+unsigned long redeQuedas = 0;            // Total de quedas da rede
+unsigned long redeRestauracoes = 0;      // Total de restaurações da rede
+unsigned long nobreakQuedas = 0;          // Total de quedas do nobreak
+unsigned long nobreakRestauracoes = 0;   // Total de restaurações do nobreak
+
+// ============ FUNÇÕES CRC16 ============
+
+uint16_t calculateCRC16(const uint8_t* data, size_t length) {
+    uint16_t crc = 0xFFFF;
+
+    for (size_t i = 0; i < length; i++) {
+        crc ^= data[i];
+        for (uint8_t j = 0; j < 8; j++) {
+            if (crc & 0x0001) {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+
+    return crc;
+}
+
+// ============ FUNÇÕES EEPROM ============
+
+void saveConfigToEEPROM() {
+    Serial.println(F("\n[SAVE] Salvando configuração na EEPROM..."));
+
+    // Calcular CRC (excluindo o próprio campo CRC)
+    size_t dataSize = sizeof(SentinelaConfig) - sizeof(uint16_t);
+    config.crc = calculateCRC16((uint8_t*)&config, dataSize);
+
+    // Gravar na EEPROM
+    EEPROM.put(EEPROM_START_ADDR, config);
+
+    Serial.print(F("[INFO] Bytes gravados: "));
+    Serial.println(sizeof(SentinelaConfig));
+    Serial.print(F("[INFO] CRC calculado: 0x"));
+    Serial.println(config.crc, HEX);
+    Serial.println(F("[OK] Configuração salva com sucesso!"));
+
+    configChanged = false;
+}
+
+bool loadConfigFromEEPROM() {
+    Serial.println(F("\n[LOAD] Carregando configuração da EEPROM..."));
+
+    EEPROM.get(EEPROM_START_ADDR, config);
+
+    // Verificar magic number
+    if (strcmp(config.magic, "SENT") != 0) {
+        Serial.println(F("[ERRO] Magic number inválido!"));
+        Serial.print(F("[INFO] Esperado: SENT, Encontrado: "));
+        Serial.println(config.magic);
+        return false;
+    }
+
+    // Verificar CRC
+    size_t dataSize = sizeof(SentinelaConfig) - sizeof(uint16_t);
+    uint16_t calculatedCRC = calculateCRC16((uint8_t*)&config, dataSize);
+
+    if (calculatedCRC != config.crc) {
+        Serial.println(F("[ERRO] CRC inválido!"));
+        Serial.print(F("[INFO] Esperado: 0x"));
+        Serial.print(config.crc, HEX);
+        Serial.print(F(", Calculado: 0x"));
+        Serial.println(calculatedCRC, HEX);
+        return false;
+    }
+
+    // Validar e corrigir timezone (corrigir bug do valor 89)
+    if (config.timezoneOffset < -12 || config.timezoneOffset > 14) {
+        Serial.println(F("[AVISO] Timezone inválido detectado, corrigindo para padrão (UTC-3)"));
+        config.timezoneOffset = -3;
+    }
+    
+    // Garantir que campos de empresa estejam inicializados se vazios
+    if (strlen(config.empresaCpfCnpj) == 0) {
+        config.empresaCpfCnpj[0] = '\0';
+    }
+    if (strlen(config.empresaNome) == 0) {
+        config.empresaNome[0] = '\0';
+    }
+
+    Serial.println(F("[OK] Configuração carregada com sucesso!"));
+    Serial.print(F("[INFO] Versão: "));
+    Serial.println(config.version);
+    Serial.print(F("[INFO] CRC: 0x"));
+    Serial.println(config.crc, HEX);
+
+    return true;
+}
+
+void setDefaultConfig() {
+    Serial.println(F("\n[DEFAULT] Configurando valores padrão..."));
+
+    // Magic e versão
+    strcpy(config.magic, "SENT");
+    config.version = CONFIG_VERSION;
+
+    // Rede - DHCP por padrão
+    config.network.useDHCP = true;
+    config.network.ip[0] = 192;
+    config.network.ip[1] = 168;
+    config.network.ip[2] = 1;
+    config.network.ip[3] = 100;
+
+    config.network.subnet[0] = 255;
+    config.network.subnet[1] = 255;
+    config.network.subnet[2] = 255;
+    config.network.subnet[3] = 0;
+
+    config.network.gateway[0] = 192;
+    config.network.gateway[1] = 168;
+    config.network.gateway[2] = 1;
+    config.network.gateway[3] = 1;
+
+    config.network.dns[0] = 8;
+    config.network.dns[1] = 8;
+    config.network.dns[2] = 8;
+    config.network.dns[3] = 8;
+
+    // Limpar contatos
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        config.contacts[i].phone[0] = '\0';
+        config.contacts[i].name[0] = '\0';
+    }
+
+    // Webhook e API
+    strcpy(config.webhookUrl, "https://chatfacil.net.br/api/sendText");
+    strcpy(config.apiKey, "");
+
+    // Heartbeat: 5 minutos (300000 ms)
+    config.heartbeatInterval = 300000;
+    
+    // Timezone: UTC-3 (Brasília)
+    config.timezoneOffset = -3;
+    
+    // Dados da empresa
+    strcpy(config.empresaCpfCnpj, "");
+    strcpy(config.empresaNome, "");
+
+    Serial.println(F("[OK] Configuração padrão aplicada!"));
+    configChanged = true;
+}
+
+// ============ FUNÇÕES DE EXIBIÇÃO ============
+
+void printCurrentConfig() {
+    Serial.println(F(""));
+    Serial.println(F("╔══════════════════════════════════════════════════╗"));
+    Serial.println(F("║    📋 CONFIGURAÇÃO ATUAL - SENTINELA             ║"));
+    Serial.println(F("╠══════════════════════════════════════════════════╣"));
+    
+    // Status EEPROM
+    Serial.print(F("║ STATUS: "));
+    if (configLoaded) {
+        Serial.print(F("✓ Carregado da EEPROM"));
+        int len = 30;
+        for (int i = len; i < 46; i++) Serial.print(' ');
+        Serial.println(F("║"));
+    } else {
+        Serial.print(F("⚠ Configuração Padrão"));
+        int len = 25;
+        for (int i = len; i < 46; i++) Serial.print(' ');
+        Serial.println(F("║"));
+    }
+    Serial.println(F("║                                               ║"));
+
+    // Rede
+    Serial.println(F("║ 🌐 REDE:                                      ║"));
+    Serial.print(F("║   Modo: "));
+    Serial.println(config.network.useDHCP ? F("DHCP                              ║") : F("IP Estático                       ║"));
+
+    if (!config.network.useDHCP) {
+        Serial.print(F("║   IP:       "));
+        for (int i = 0; i < 4; i++) {
+            Serial.print(config.network.ip[i]);
+            if (i < 3) Serial.print('.');
+        }
+        Serial.println(F("                      ║"));
+
+        Serial.print(F("║   Subnet:   "));
+        for (int i = 0; i < 4; i++) {
+            Serial.print(config.network.subnet[i]);
+            if (i < 3) Serial.print('.');
+        }
+        Serial.println(F("                  ║"));
+
+        Serial.print(F("║   Gateway:  "));
+        for (int i = 0; i < 4; i++) {
+            Serial.print(config.network.gateway[i]);
+            if (i < 3) Serial.print('.');
+        }
+        Serial.println(F("                      ║"));
+
+        Serial.print(F("║   DNS:      "));
+        for (int i = 0; i < 4; i++) {
+            Serial.print(config.network.dns[i]);
+            if (i < 3) Serial.print('.');
+        }
+        Serial.println(F("                          ║"));
+    }
+
+    Serial.println(F("║                                               ║"));
+
+    // Contatos
+    Serial.println(F("║ 📱 CONTATOS WHATSAPP:                         ║"));
+    bool hasContacts = false;
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        if (strlen(config.contacts[i].phone) > 0) {
+            hasContacts = true;
+            Serial.print(F("║   ["));
+            Serial.print(i + 1);
+            Serial.print(F("] "));
+            Serial.print(config.contacts[i].phone);
+            Serial.print(F(" - "));
+            Serial.print(config.contacts[i].name);
+
+            // Preencher com espaços até 45 chars
+            int len = strlen(config.contacts[i].phone) + strlen(config.contacts[i].name) + 9;
+            for (int j = len; j < 45; j++) Serial.print(' ');
+            Serial.println(F("║"));
+        }
+    }
+    if (!hasContacts) {
+        Serial.println(F("║   Nenhum contato cadastrado                   ║"));
+    }
+
+    Serial.println(F("║                                               ║"));
+
+    // API
+    Serial.println(F("║ 🔗 API/WEBHOOK:                              ║"));
+    Serial.print(F("║   URL: "));
+    Serial.print(config.webhookUrl);
+    int len = strlen(config.webhookUrl) + 9;
+    for (int i = len; i < 46; i++) Serial.print(' ');
+    Serial.println(F("║"));
+
+    Serial.print(F("║   Key: "));
+    if (strlen(config.apiKey) > 0) {
+        Serial.print(F("**********"));
+        for (int i = 19; i < 46; i++) Serial.print(' ');
+    } else {
+        Serial.print(F("(não configurada)"));
+        for (int i = 26; i < 46; i++) Serial.print(' ');
+    }
+    Serial.println(F("║"));
+
+    Serial.println(F("║                                               ║"));
+
+    // Heartbeat
+    Serial.println(F("║ 💓 HEARTBEAT:                                 ║"));
+    unsigned long intervalSec = config.heartbeatInterval / 1000;
+    Serial.print(F("║   Intervalo: "));
+    Serial.print(intervalSec);
+    Serial.print(F(" segundos"));
+    
+    // Mostrar também em minutos/horas se aplicável
+    if (intervalSec >= 3600) {
+        unsigned long hours = intervalSec / 3600;
+        Serial.print(F(" ("));
+        Serial.print(hours);
+        Serial.print(F("h)"));
+    } else if (intervalSec >= 60) {
+        unsigned long minutes = intervalSec / 60;
+        Serial.print(F(" ("));
+        Serial.print(minutes);
+        Serial.print(F("min)"));
+    }
+    
+    len = 17 + String(intervalSec).length();
+    if (intervalSec >= 3600) len += 5;
+    else if (intervalSec >= 60) len += 6;
+    for (int i = len; i < 46; i++) Serial.print(' ');
+    Serial.println(F("║"));
+    
+    // Estatísticas
+    Serial.println(F("║                                               ║"));
+    Serial.println(F("║ 📊 ESTATÍSTICAS:                             ║"));
+    int contactCount = 0;
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        if (strlen(config.contacts[i].phone) > 0) contactCount++;
+    }
+    Serial.print(F("║   Contatos cadastrados: "));
+    Serial.print(contactCount);
+    Serial.print(F("/"));
+    Serial.print(MAX_CONTACTS);
+    len = 28 + String(contactCount).length() + String(MAX_CONTACTS).length();
+    for (int i = len; i < 46; i++) Serial.print(' ');
+    Serial.println(F("║"));
+    
+    bool apiConfigured = (strlen(config.webhookUrl) > 0 && strlen(config.apiKey) > 0);
+    Serial.print(F("║   API configurada: "));
+    Serial.print(apiConfigured ? F("Sim") : F("Não"));
+    len = 23 + (apiConfigured ? 3 : 3);
+    for (int i = len; i < 46; i++) Serial.print(' ');
+    Serial.println(F("║"));
+
+    Serial.println(F("╚════════════════════════════════════════════════╝"));
+    Serial.println();
+}
+
+void showMenu() {    
+    Serial.println(F("╔══════════════════════════════════════════════════╗"));
+    Serial.println(F("║     SENTINELA - Configuração v1.0                ║"));
+    Serial.println(F("╠══════════════════════════════════════════════════╣"));
+    Serial.println(F("║                                                  ║"));
+    Serial.println(F("║  [1] Configurar Rede                             ║"));
+    Serial.println(F("║  [2] Configurar Contatos WhatsApp                ║"));
+    Serial.println(F("║  [3] Configurar API/Webhook                      ║"));
+    Serial.println(F("║  [4] Configurar Heartbeat                        ║"));
+    Serial.println(F("║  [T] Configurar Fuso Horário                     ║"));
+    Serial.println(F("║  [5] Ver Configuração Atual                      ║"));
+    Serial.println(F("║  [6] Salvar na EEPROM                            ║"));
+    Serial.println(F("║  [7] Carregar da EEPROM                          ║"));
+    Serial.println(F("║  [8] Reset para Padrões                          ║"));
+    Serial.println(F("║  [9] Listar Contatos                             ║"));
+    Serial.println(F("║  [V] Visualizar no Display                       ║"));
+    Serial.println(F("║  [P] Modo Apresentacao (Clinica/Innersoft)      ║"));
+    Serial.println(F("║  [R] Reset de Fábrica (Apagar EEPROM)            ║"));
+    Serial.println(F("║  [0] Sair                                        ║"));
+    Serial.println(F("║                                                  ║"));
+    Serial.println(F("╚══════════════════════════════════════════════════╝"));
+    Serial.println();
+    Serial.print(F("Escolha uma opção: "));
+}
+
+// ============ FUNÇÕES DE ENTRADA ============
+
+String readLine() {
+    String input = "";
+    unsigned long timeout = millis() + 10000; // Timeout de 10 segundos
+    
+    while (millis() < timeout) {
+        if (Serial.available()) {
+            char c = Serial.read();
+            if (c == '\n' || c == '\r') {
+                if (input.length() > 0) break;
+            } else {
+                input += c;
+            }
+            timeout = millis() + 10000; // Resetar timeout a cada caractere recebido
+        }
+        delay(10); // Pequeno delay para não sobrecarregar
+    }
+    
+    // Se timeout, retornar string vazia ou o que foi coletado
+    return input;
+}
+
+void configureNetwork() {
+    Serial.println(F("\n=== CONFIGURAÇÃO DE REDE ===\n"));
+
+    // Escolher modo
+    Serial.println(F("Modo de rede:"));
+    Serial.println(F("  [1] DHCP (automático)"));
+    Serial.println(F("  [2] IP Estático"));
+    Serial.print(F("\nEscolha: "));
+
+    String choice = readLine();
+    Serial.println(choice);
+
+    if (choice == "1") {
+        config.network.useDHCP = true;
+        Serial.println(F("[OK] Modo DHCP configurado!"));
+        configChanged = true;
+
+    } else if (choice == "2") {
+        config.network.useDHCP = false;
+
+        // IP
+        Serial.print(F("\nIP estático (ex: 192.168.1.100): "));
+        String ipStr = readLine();
+        Serial.println(ipStr);
+        sscanf(ipStr.c_str(), "%hhu.%hhu.%hhu.%hhu",
+               &config.network.ip[0], &config.network.ip[1],
+               &config.network.ip[2], &config.network.ip[3]);
+
+        // Subnet
+        Serial.print(F("Subnet (ex: 255.255.255.0): "));
+        String subnetStr = readLine();
+        Serial.println(subnetStr);
+        sscanf(subnetStr.c_str(), "%hhu.%hhu.%hhu.%hhu",
+               &config.network.subnet[0], &config.network.subnet[1],
+               &config.network.subnet[2], &config.network.subnet[3]);
+
+        // Gateway
+        Serial.print(F("Gateway (ex: 192.168.1.1): "));
+        String gwStr = readLine();
+        Serial.println(gwStr);
+        sscanf(gwStr.c_str(), "%hhu.%hhu.%hhu.%hhu",
+               &config.network.gateway[0], &config.network.gateway[1],
+               &config.network.gateway[2], &config.network.gateway[3]);
+
+        // DNS
+        Serial.print(F("DNS (ex: 8.8.8.8): "));
+        String dnsStr = readLine();
+        Serial.println(dnsStr);
+        sscanf(dnsStr.c_str(), "%hhu.%hhu.%hhu.%hhu",
+               &config.network.dns[0], &config.network.dns[1],
+               &config.network.dns[2], &config.network.dns[3]);
+
+        Serial.println(F("\n[OK] IP Estático configurado!"));
+        configChanged = true;
+
+    } else {
+        Serial.println(F("[ERRO] Opção inválida!"));
+    }
+}
+
+void configureContacts() {
+    Serial.println(F("\n=== CONFIGURAÇÃO DE CONTATOS WHATSAPP ===\n"));
+
+    // Mostrar contatos atuais
+    Serial.println(F("Contatos atuais:"));
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        Serial.print(F("  ["));
+        Serial.print(i + 1);
+        Serial.print(F("] "));
+        if (strlen(config.contacts[i].phone) > 0) {
+            Serial.print(config.contacts[i].phone);
+            Serial.print(F(" - "));
+            Serial.println(config.contacts[i].name);
+        } else {
+            Serial.println(F("(vazio)"));
+        }
+    }
+
+    Serial.println(F("\nAções:"));
+    Serial.println(F("  [1-5] Editar contato"));
+    Serial.println(F("  [0] Voltar"));
+    Serial.print(F("\nEscolha: "));
+
+    String choice = readLine();
+    Serial.println(choice);
+
+    int contactNum = choice.toInt();
+    if (contactNum >= 1 && contactNum <= MAX_CONTACTS) {
+        int idx = contactNum - 1;
+
+        Serial.print(F("\nTelefone (11 dígitos, ex: 87991130207): "));
+        String phone = readLine();
+        Serial.println(phone);
+
+        if (phone.length() == 11) {
+            phone.toCharArray(config.contacts[idx].phone, 12);
+
+            Serial.print(F("Nome (até 50 caracteres): "));
+            String name = readLine();
+            Serial.println(name);
+
+            if (name.length() <= 50) {
+                name.toCharArray(config.contacts[idx].name, 51);
+                Serial.println(F("\n[OK] Contato salvo!"));
+                configChanged = true;
+            } else {
+                Serial.println(F("\n[ERRO] Nome muito longo!"));
+            }
+        } else {
+            Serial.println(F("\n[ERRO] Telefone deve ter 11 dígitos!"));
+        }
+    }
+}
+
+void configureAPI() {
+    Serial.println(F("\n=== CONFIGURAÇÃO DE API/WEBHOOK ===\n"));
+
+    Serial.print(F("URL do Webhook/WAHA (até 128 chars): "));
+    String url = readLine();
+    Serial.println(url);
+
+    if (url.length() <= 128) {
+        url.toCharArray(config.webhookUrl, 129);
+
+        Serial.print(F("API Key (até 64 chars): "));
+        String key = readLine();
+        Serial.println(F("***"));  // Não mostra a chave
+
+        if (key.length() <= 64) {
+            key.toCharArray(config.apiKey, 65);
+            Serial.println(F("\n[OK] API configurada!"));
+            configChanged = true;
+        } else {
+            Serial.println(F("\n[ERRO] API Key muito longa!"));
+        }
+    } else {
+        Serial.println(F("\n[ERRO] URL muito longa!"));
+    }
+}
+
+void configureEmpresa() {
+    Serial.println(F("\n=== CONFIGURAÇÃO DA EMPRESA ===\n"));
+    
+    Serial.print(F("CPF/CNPJ atual: "));
+    if (strlen(config.empresaCpfCnpj) > 0) {
+        Serial.println(config.empresaCpfCnpj);
+    } else {
+        Serial.println(F("(não configurado)"));
+    }
+    
+    Serial.print(F("Nome/Razão Social atual: "));
+    if (strlen(config.empresaNome) > 0) {
+        Serial.println(config.empresaNome);
+    } else {
+        Serial.println(F("(não configurado)"));
+    }
+    
+    Serial.print(F("\nDigite o CPF ou CNPJ (ou Enter para manter): "));
+    String cpfCnpj = readLine();
+    if (cpfCnpj.length() > 0) {
+        cpfCnpj.toCharArray(config.empresaCpfCnpj, sizeof(config.empresaCpfCnpj));
+        configChanged = true;
+    }
+    
+    Serial.print(F("Digite o Nome ou Razão Social (ou Enter para manter): "));
+    String nome = readLine();
+    if (nome.length() > 0) {
+        nome.toCharArray(config.empresaNome, sizeof(config.empresaNome));
+        configChanged = true;
+    }
+    
+    if (configChanged) {
+        Serial.println(F("\n[OK] Dados da empresa atualizados!"));
+    }
+}
+
+void configureTimezone() {
+    Serial.println(F("\n=== CONFIGURAÇÃO DE FUSO HORÁRIO ===\n"));
+    
+    Serial.print(F("Fuso horário atual: UTC"));
+    if (config.timezoneOffset >= 0) Serial.print('+');
+    Serial.println(config.timezoneOffset);
+    
+    Serial.println(F("\nFusos horários do Brasil:"));
+    Serial.println(F("  [1] Fernando de Noronha (UTC-2)"));
+    Serial.println(F("  [2] Brasília - Horário de Brasília (UTC-3) - Padrão"));
+    Serial.println(F("  [3] Manaus - Amazonas (UTC-4)"));
+    Serial.println(F("  [4] Rio Branco - Acre (UTC-5)"));
+    
+    Serial.print(F("\nEscolha o fuso horário (1-4): "));
+    String input = readLine();
+    
+    int choice = input.toInt();
+    int offset = -3; // Padrão Brasília
+    
+    switch (choice) {
+        case 1:
+            offset = -2; // Fernando de Noronha
+            break;
+        case 2:
+            offset = -3; // Brasília
+            break;
+        case 3:
+            offset = -4; // Manaus
+            break;
+        case 4:
+            offset = -5; // Rio Branco
+            break;
+        default:
+            Serial.println(F("\n[ERRO] Opção inválida! Mantendo fuso atual."));
+            return;
+    }
+    
+    config.timezoneOffset = offset;
+    configChanged = true;
+    
+    Serial.print(F("\n[OK] Fuso horário configurado para UTC"));
+    if (offset >= 0) Serial.print('+');
+    Serial.print(offset);
+    Serial.print(F(" ("));
+    switch (choice) {
+        case 1: Serial.print(F("Fernando de Noronha")); break;
+        case 2: Serial.print(F("Brasília")); break;
+        case 3: Serial.print(F("Manaus")); break;
+        case 4: Serial.print(F("Rio Branco")); break;
+    }
+    Serial.println(F(")"));
+    
+    // Recalcular epochTime com novo timezone
+    if (ntpSynced) {
+        // Ajustar epochTime para o novo timezone
+        epochTime = epochTime - (config.timezoneOffset * 3600) + (offset * 3600);
+    }
+}
+
+void configureHeartbeat() {
+    Serial.println(F("\n=== CONFIGURAÇÃO DE HEARTBEAT ===\n"));
+
+    Serial.print(F("Intervalo em segundos (ex: 300 = 5 min): "));
+    String interval = readLine();
+    Serial.println(interval);
+
+    unsigned long seconds = interval.toInt();
+    if (seconds > 0 && seconds <= 3600) {  // Max 1 hora
+        config.heartbeatInterval = seconds * 1000;
+        Serial.print(F("\n[OK] Heartbeat configurado para "));
+        Serial.print(seconds);
+        Serial.println(F(" segundos!"));
+        configChanged = true;
+    } else {
+        Serial.println(F("\n[ERRO] Valor inválido! Use entre 1 e 3600 segundos."));
+    }
+}
+
+void listContacts() {
+    Serial.println(F("\n╔══════════════════════════════════════════════════╗"));
+    Serial.println(F("║         CONTATOS CADASTRADOS                  ║"));
+    Serial.println(F("╠══════════════════════════════════════════════════╣"));
+
+    bool hasContacts = false;
+
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        if (strlen(config.contacts[i].phone) > 0) {
+            hasContacts = true;
+
+            Serial.print(F("║ ["));
+            Serial.print(i + 1);
+            Serial.print(F("] "));
+
+            // Telefone formatado (XX) XXXXX-XXXX
+            char phoneFormatted[16];
+            sprintf(phoneFormatted, "(%c%c) %c%c%c%c%c-%c%c%c%c",
+                config.contacts[i].phone[0], config.contacts[i].phone[1],
+                config.contacts[i].phone[2], config.contacts[i].phone[3],
+                config.contacts[i].phone[4], config.contacts[i].phone[5],
+                config.contacts[i].phone[6], config.contacts[i].phone[7],
+                config.contacts[i].phone[8], config.contacts[i].phone[9],
+                config.contacts[i].phone[10]);
+
+            Serial.print(phoneFormatted);
+            Serial.println(F("              ║"));
+
+            Serial.print(F("║     "));
+            Serial.print(config.contacts[i].name);
+
+            // Preencher espaços até completar a linha
+            int len = strlen(config.contacts[i].name) + 5;
+            for (int j = len; j < 46; j++) Serial.print(' ');
+            Serial.println(F("║"));
+
+            Serial.println(F("║                                               ║"));
+        }
+    }
+
+    if (!hasContacts) {
+        Serial.println(F("║                                               ║"));
+        Serial.println(F("║     Nenhum contato cadastrado ainda.          ║"));
+        Serial.println(F("║                                               ║"));
+        Serial.println(F("║     Use a opção [2] para adicionar            ║"));
+        Serial.println(F("║     contatos WhatsApp.                        ║"));
+        Serial.println(F("║                                               ║"));
+    }
+
+    Serial.println(F("╚═══════════════════════════════════════════════╝"));
+    Serial.println();
+}
+
+void factoryReset() {
+    Serial.println(F("\n╔════════════════════════════════════════════════╗"));
+    Serial.println(F("║           ⚠️  RESET DE FÁBRICA  ⚠️            ║"));
+    Serial.println(F("╠════════════════════════════════════════════════╣"));
+    Serial.println(F("║                                               ║"));
+    Serial.println(F("║  ATENÇÃO: Esta ação vai APAGAR TODOS os       ║"));
+    Serial.println(F("║  dados da EEPROM de forma PERMANENTE!         ║"));
+    Serial.println(F("║                                               ║"));
+    Serial.println(F("║  Dados que serão perdidos:                    ║"));
+    Serial.println(F("║  - Configurações de rede                      ║"));
+    Serial.println(F("║  - Todos os contatos WhatsApp                 ║"));
+    Serial.println(F("║  - URL do webhook e API Key                   ║"));
+    Serial.println(F("║  - Configuração de heartbeat                  ║"));
+    Serial.println(F("║                                               ║"));
+    Serial.println(F("╚════════════════════════════════════════════════╝"));
+    Serial.println();
+    Serial.print(F("Digite 'SIM' para confirmar: "));
+
+    String confirm = readLine();
+    Serial.println(confirm);
+
+    if (confirm == "SIM") {
+        Serial.println(F("\n[RESET] Apagando EEPROM..."));
+
+        // Apaga toda a área de configuração (539 bytes)
+        for (int i = EEPROM_START_ADDR; i < EEPROM_START_ADDR + sizeof(SentinelaConfig); i++) {
+            EEPROM.write(i, 0xFF);
+        }
+
+        Serial.println(F("[OK] EEPROM apagada com sucesso!"));
+        Serial.println(F("[INFO] Aplicando configuração padrão..."));
+
+        setDefaultConfig();
+        configLoaded = false;
+
+        Serial.println(F(""));
+        Serial.println(F("╔══════════════════════════════════════════════════╗"));
+        Serial.println(F("║        RESET DE FÁBRICA CONCLUÍDO                ║"));
+        Serial.println(F("╠══════════════════════════════════════════════════╣"));
+        Serial.println(F("║                                                  ║"));
+        Serial.println(F("║  O dispositivo foi restaurado para os            ║"));
+        Serial.println(F("║  valores padrão de fábrica.                      ║"));
+        Serial.println(F("║                                                  ║"));
+        Serial.println(F("║  Use a opção [6] para salvar a nova              ║"));
+        Serial.println(F("║  configuração na EEPROM.                         ║"));
+        Serial.println(F("║                                                  ║"));
+        Serial.println(F("╚══════════════════════════════════════════════════╝"));
+
+    } else {
+        Serial.println(F("\n[INFO] Reset de fábrica cancelado."));
+    }
+}
+
+// ============ DISPLAY ============
+
+void updateDisplay() {
+    u8g.firstPage();
+    do {
+        if (presentationMode) {
+            // Modo de apresentação (clínica/Innersoft)
+            showPresentation();
+        } else if (viewMode) {
+            // Modo de visualização detalhada
+            showConfigView();
+        } else {
+            // Modo normal (resumo)
+            showDisplaySummary();
+        }
+    } while (u8g.nextPage());
+}
+
+void showDisplaySummary() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(15, 0, "CONFIGURACAO");
+    u8g.drawFrame(0, 0, 128, 64);
+
+    u8g.setFont(u8g_font_5x7);
+
+    if (configLoaded) {
+        u8g.drawStr(5, 15, "Status: CONFIG OK");
+
+        // Modo de rede
+        u8g.drawStr(5, 27, config.network.useDHCP ? "Rede: DHCP" : "Rede: IP Estatico");
+        
+        // Status de rede (se houver problema, mostrar aviso)
+        if (networkStatus == NET_DISCONNECTED) {
+            u8g.drawStr(5, 39, "AVISO: Sem link!");
+        } else if (networkStatus == NET_NO_INTERNET) {
+            u8g.drawStr(5, 39, "AVISO: Sem internet!");
+        } else {
+            // Contatos
+            int contactCount = 0;
+            for (int i = 0; i < MAX_CONTACTS; i++) {
+                if (strlen(config.contacts[i].phone) > 0) contactCount++;
+            }
+            char contactStr[20];
+            sprintf(contactStr, "Contatos: %d", contactCount);
+            u8g.drawStr(5, 39, contactStr);
+        }
+
+        // Heartbeat
+        char hbStr[25];
+        sprintf(hbStr, "HB: %lus", config.heartbeatInterval / 1000);
+        u8g.drawStr(5, 51, hbStr);
+
+    } else {
+        u8g.drawStr(5, 27, "EEPROM: NAO CONFIG");
+        u8g.drawStr(5, 39, "Use Serial para");
+        u8g.drawStr(5, 51, "configurar");
+    }
+}
+
+void showConfigView() {
+    // Atualiza tela automaticamente a cada VIEW_SCROLL_DELAY
+    unsigned long now = millis();
+    if (now - lastViewUpdate >= VIEW_SCROLL_DELAY) {
+        viewScreen = (viewScreen + 1) % 5; // 5 telas (0-4)
+        lastViewUpdate = now;
+    }
+
+    u8g.setFont(u8g_font_6x10);
+    
+    switch (viewScreen) {
+        case 0:
+            showViewNetwork();
+            break;
+        case 1:
+            showViewContacts();
+            break;
+        case 2:
+            showViewAPI();
+            break;
+        case 3:
+            showViewHeartbeat();
+            break;
+        case 4:
+            showViewSummary();
+            break;
+    }
+    
+    // Indicador de tela (página X/5)
+    u8g.setFont(u8g_font_5x7);
+    char pageStr[10];
+    sprintf(pageStr, "%d/5", viewScreen + 1);
+    u8g.drawStr(110, 63, pageStr);
+}
+
+void showViewNetwork() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(30, 0, "REDE");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    if (config.network.useDHCP) {
+        u8g.drawStr(5, 20, "Modo: DHCP");
+        u8g.drawStr(5, 30, "IP: Automatico");
+    } else {
+        u8g.drawStr(5, 20, "Modo: IP Estatico");
+        
+        // IP
+        char ipStr[20];
+        sprintf(ipStr, "IP: %d.%d.%d.%d", 
+                config.network.ip[0], config.network.ip[1],
+                config.network.ip[2], config.network.ip[3]);
+        u8g.drawStr(5, 30, ipStr);
+        
+        // Gateway
+        char gwStr[25];
+        sprintf(gwStr, "GW: %d.%d.%d.%d",
+                config.network.gateway[0], config.network.gateway[1],
+                config.network.gateway[2], config.network.gateway[3]);
+        u8g.drawStr(5, 40, gwStr);
+        
+        // Subnet
+        char snStr[25];
+        sprintf(snStr, "SN: %d.%d.%d.%d",
+                config.network.subnet[0], config.network.subnet[1],
+                config.network.subnet[2], config.network.subnet[3]);
+        u8g.drawStr(5, 50, snStr);
+    }
+}
+
+void showViewContacts() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(20, 0, "CONTATOS");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    int contactCount = 0;
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        if (strlen(config.contacts[i].phone) > 0) contactCount++;
+    }
+    
+    if (contactCount == 0) {
+        u8g.drawStr(20, 30, "Nenhum contato");
+        u8g.drawStr(25, 40, "cadastrado");
+    } else {
+        char countStr[20];
+        sprintf(countStr, "Total: %d contato(s)", contactCount);
+        u8g.drawStr(5, 20, countStr);
+        
+        // Mostra primeiro contato
+        u8g.drawStr(5, 32, "[1]");
+        char phoneDisplay[15];
+        // Formata telefone: (87) 99113-0207
+        sprintf(phoneDisplay, "(%c%c) %c%c%c%c%c-%c%c%c%c",
+                config.contacts[0].phone[0], config.contacts[0].phone[1],
+                config.contacts[0].phone[2], config.contacts[0].phone[3],
+                config.contacts[0].phone[4], config.contacts[0].phone[5],
+                config.contacts[0].phone[6], config.contacts[0].phone[7],
+                config.contacts[0].phone[8], config.contacts[0].phone[9],
+                config.contacts[0].phone[10]);
+        u8g.drawStr(20, 32, phoneDisplay);
+        
+        // Nome (truncado se muito longo)
+        char nameDisplay[20];
+        strncpy(nameDisplay, config.contacts[0].name, 19);
+        nameDisplay[19] = '\0';
+        u8g.drawStr(5, 42, nameDisplay);
+        
+        if (contactCount > 1) {
+            char moreStr[15];
+            sprintf(moreStr, "+%d mais...", contactCount - 1);
+            u8g.drawStr(5, 52, moreStr);
+        }
+    }
+}
+
+void showViewAPI() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(40, 0, "API");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    // URL (truncada se muito longa)
+    u8g.drawStr(5, 20, "URL:");
+    char urlDisplay[25];
+    if (strlen(config.webhookUrl) > 0) {
+        strncpy(urlDisplay, config.webhookUrl, 24);
+        urlDisplay[24] = '\0';
+        // Se muito longa, mostra início
+        if (strlen(config.webhookUrl) > 24) {
+            urlDisplay[21] = '.';
+            urlDisplay[22] = '.';
+            urlDisplay[23] = '.';
+            urlDisplay[24] = '\0';
+        }
+        u8g.drawStr(5, 30, urlDisplay);
+    } else {
+        u8g.drawStr(5, 30, "(nao configurada)");
+    }
+    
+    // API Key
+    u8g.drawStr(5, 42, "Key:");
+    if (strlen(config.apiKey) > 0) {
+        u8g.drawStr(5, 52, "**********");
+    } else {
+        u8g.drawStr(5, 52, "(nao configurada)");
+    }
+}
+
+void showViewHeartbeat() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(15, 0, "HEARTBEAT");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    unsigned long intervalSec = config.heartbeatInterval / 1000;
+    char hbStr[30];
+    sprintf(hbStr, "Intervalo: %lu segundos", intervalSec);
+    u8g.drawStr(5, 25, hbStr);
+    
+    // Conversão para minutos/horas se necessário
+    if (intervalSec >= 3600) {
+        unsigned long hours = intervalSec / 3600;
+        char hoursStr[20];
+        sprintf(hoursStr, "(%lu hora(s))", hours);
+        u8g.drawStr(5, 35, hoursStr);
+    } else if (intervalSec >= 60) {
+        unsigned long minutes = intervalSec / 60;
+        char minStr[20];
+        sprintf(minStr, "(%lu minuto(s))", minutes);
+        u8g.drawStr(5, 35, minStr);
+    }
+    
+    u8g.drawStr(5, 50, "Status: Ativo");
+}
+
+void showViewSummary() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(25, 0, "RESUMO");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    // Status EEPROM
+    u8g.drawStr(5, 20, configLoaded ? "EEPROM: OK" : "EEPROM: Padrao");
+    
+    // Rede
+    u8g.drawStr(5, 30, config.network.useDHCP ? "Rede: DHCP" : "Rede: Estatico");
+    
+    // Contatos
+    int contactCount = 0;
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        if (strlen(config.contacts[i].phone) > 0) contactCount++;
+    }
+    char contactStr[20];
+    sprintf(contactStr, "Contatos: %d/5", contactCount);
+    u8g.drawStr(5, 40, contactStr);
+    
+    // API configurada?
+    bool apiConfigured = (strlen(config.webhookUrl) > 0 && strlen(config.apiKey) > 0);
+    u8g.drawStr(5, 50, apiConfigured ? "API: Configurada" : "API: Pendente");
+}
+
+// ============ FUNÇÕES DE APRESENTAÇÃO ============
+
+void showPresentation() {
+    // Atualiza tela automaticamente a cada PRESENTATION_DELAY
+    unsigned long now = millis();
+    if (now - lastPresentationUpdate >= PRESENTATION_DELAY) {
+        presentationScreen = (presentationScreen + 1) % 5; // Alterna entre 0, 1, 2, 3 e 4
+        lastPresentationUpdate = now;
+    }
+
+    if (presentationScreen == 0) {
+        showClinicaScreen();
+    } else if (presentationScreen == 1) {
+        showInnersoftScreen();
+    } else if (presentationScreen == 2) {
+        showClockScreen();
+    } else if (presentationScreen == 3) {
+        showEnergiaScreen();
+    } else {
+        showNetworkStatusScreen();
+    }
+}
+
+void showClinicaScreen() {
+    // Tela da Clínica - uma palavra por linha
+    u8g.setFont(u8g_font_6x10);
+    
+    // Título
+    u8g.drawStr(25, 0, "CLINICA");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    // "Clinica" - linha 1
+    u8g.drawStr(35, 18, "Clinica de ");
+    
+    // "de" - linha 2
+    u8g.drawStr(55, 28, "Radiologia e ");
+    
+    // "Radiologia" - linha 3
+    u8g.drawStr(20, 38, "Ultrassonografia");
+            
+    // "Ultrassonografia" - linha 5 (pode precisar truncar)
+    u8g.drawStr(5, 58, "");
+}
+
+void showInnersoftScreen() {
+    // Tela da Innersoft
+    u8g.setFont(u8g_font_6x10);
+    
+    // Título
+    u8g.drawStr(20, 0, "INNERSOFT");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    // "Innersoft Tecnologia"
+    u8g.drawStr(15, 22, "Innersoft");
+    u8g.drawStr(20, 32, "Tecnologia");
+    
+    // Linha separadora
+    u8g.drawHLine(0, 42, 128);
+    
+    // "SENTINELA IS-2560"
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(15, 52, "SENTINELA");
+    u8g.setFont(u8g_font_5x7);
+    u8g.drawStr(35, 62, "IS-2560");
+}
+
+void togglePresentationMode() {
+    presentationMode = !presentationMode;
+    presentationScreen = 0;
+    lastPresentationUpdate = millis();
+    
+    if (presentationMode) {
+        Serial.println(F("\n[INFO] Modo de apresentação ATIVADO"));
+        Serial.println(F("[INFO] Exibindo telas da Clínica e Innersoft"));
+    } else {
+        Serial.println(F("\n[INFO] Modo de apresentação DESATIVADO"));
+    }
+    
+    updateDisplay();
+}
+
+// ============ NTP E RELÓGIO ============
+
+unsigned long sendNTPPacket(IPAddress& address) {
+    memset(packetBuffer, 0, NTP_PACKET_SIZE);
+    
+    // Inicializar valores necessários para o pacote NTP
+    packetBuffer[0] = 0b11100011; // LI, VN, Mode
+    packetBuffer[1] = 0;          // Stratum
+    packetBuffer[2] = 6;          // Polling Interval
+    packetBuffer[3] = 0xEC;       // Precision
+    
+    // 8 bytes de zero para Root Delay & Root Dispersion
+    packetBuffer[12] = 49;
+    packetBuffer[13] = 0x4E;
+    packetBuffer[14] = 49;
+    packetBuffer[15] = 52;
+    
+    // Enviar pacote
+    Udp.beginPacket(address, 123);
+    Udp.write(packetBuffer, NTP_PACKET_SIZE);
+    Udp.endPacket();
+    
+    return millis();
+}
+
+bool updateNTPTime() {
+    Serial.print(F("[NTP] Conectando a servidor NTP ("));
+    Serial.print(timeServer);
+    Serial.println(F(")"));
+    
+    unsigned long sendTime = sendNTPPacket(timeServer);
+    delay(1000);
+    
+    int cb = Udp.parsePacket();
+    if (cb) {
+        Serial.println(F("[NTP] Pacote recebido!"));
+        Udp.read(packetBuffer, NTP_PACKET_SIZE);
+        
+        // Timestamp está nos bytes 40-43
+        unsigned long highWord = word(packetBuffer[40], packetBuffer[41]);
+        unsigned long lowWord = word(packetBuffer[42], packetBuffer[43]);
+        unsigned long secsSince1900 = highWord << 16 | lowWord;
+        
+        // Converter de 1900 para 1970 (Unix epoch)
+        const unsigned long seventyYears = 2208988800UL;
+        unsigned long baseEpoch = secsSince1900 - seventyYears;
+        
+        // Aplicar timezone
+        baseEpoch += (config.timezoneOffset * 3600);
+        
+        // Salvar o epoch base e o momento da sincronização
+        epochTime = baseEpoch;
+        lastTimeSync = millis();
+        ntpSynced = true;
+        
+        Serial.print(F("[NTP] Hora sincronizada: "));
+        printDateTime(epochTime);
+        Serial.println();
+        
+        return true;
+    } else {
+        Serial.println(F("[NTP] Timeout - nenhum pacote recebido"));
+        return false;
+    }
+}
+
+void updateLocalTime() {
+    if (ntpSynced) {
+        // Não atualizar epochTime aqui - ele só muda quando recebe novo pacote NTP
+        // O tempo atual será calculado dinamicamente quando necessário
+    }
+}
+
+const char* getDayNamePT(unsigned long epoch) {
+    // Segunda = 0, Domingo = 6
+    unsigned long days = epoch / 86400;
+    int dayOfWeek = (days + 4) % 7; // 1 Jan 1970 foi quinta (4)
+    
+    const char* daysPT[] = {"Domingo", "Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado"};
+    return daysPT[dayOfWeek];
+}
+
+const char* getMonthNamePT(int month) {
+    const char* monthsPT[] = {
+        "Jan", "Fev", "Mar", "Abr", "Mai", "Jun",
+        "Jul", "Ago", "Set", "Out", "Nov", "Dez"
+    };
+    return monthsPT[month - 1];
+}
+
+void formatDateTimePT(unsigned long epoch, char* buffer, size_t bufSize) {
+    // Calcular data/hora
+    unsigned long days = epoch / 86400;
+    unsigned long seconds = epoch % 86400;
+    
+    int hour = seconds / 3600;
+    int minute = (seconds % 3600) / 60;
+    int second = seconds % 60;
+    
+    // Calcular data (aproximado, mas funcional)
+    int year = 1970;
+    int month = 1;
+    int day = 1;
+    
+    // Algoritmo simplificado para calcular data
+    unsigned long tempDays = days;
+    while (tempDays >= 365) {
+        bool isLeap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+        int daysInYear = isLeap ? 366 : 365;
+        if (tempDays >= daysInYear) {
+            tempDays -= daysInYear;
+            year++;
+        } else {
+            break;
+        }
+    }
+    
+    int daysInMonth[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) {
+        daysInMonth[1] = 29; // Ano bissexto
+    }
+    
+    while (tempDays >= daysInMonth[month - 1]) {
+        tempDays -= daysInMonth[month - 1];
+        month++;
+        if (month > 12) {
+            month = 1;
+            year++;
+        }
+    }
+    day = tempDays + 1;
+    
+    // Formatar: "Seg, 22 Nov 2025 - 15:30" (sem segundos)
+    snprintf(buffer, bufSize, "%s, %02d %s %04d - %02d:%02d",
+             getDayNamePT(epoch), day, getMonthNamePT(month), year, hour, minute);
+}
+
+void printDateTime(unsigned long epoch) {
+    char buffer[60];
+    formatDateTimePT(epoch, buffer, sizeof(buffer));
+    Serial.print(buffer);
+}
+
+void showClockScreen() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(30, 0, "RELOGIO");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    if (ntpSynced) {
+        // Calcular tempo atual baseado no último sync + tempo decorrido
+        unsigned long elapsed = (millis() - lastTimeSync) / 1000;
+        unsigned long currentEpoch = epochTime + elapsed;
+        
+        char dateTimeStr[60];
+        formatDateTimePT(currentEpoch, dateTimeStr, sizeof(dateTimeStr));
+        
+        // Quebrar em linhas para o display
+        // Formato: "Seg, 22 Nov 2025"
+        char datePart[25];
+        char timePart[15];
+        
+        // Extrair data (até o "-")
+        int dashPos = -1;
+        for (int i = 0; i < strlen(dateTimeStr); i++) {
+            if (dateTimeStr[i] == '-') {
+                dashPos = i;
+                break;
+            }
+        }
+        
+        if (dashPos > 0) {
+            strncpy(datePart, dateTimeStr, dashPos - 1);
+            datePart[dashPos - 1] = '\0';
+            strcpy(timePart, dateTimeStr + dashPos + 2);
+        } else {
+            strcpy(datePart, dateTimeStr);
+            strcpy(timePart, "");
+        }
+        
+        // Exibir data
+        u8g.drawStr(5, 22, datePart);
+        
+        // Exibir hora
+        u8g.setFont(u8g_font_9x15B);
+        u8g.drawStr(20, 42, timePart);
+        
+        // Status
+        u8g.setFont(u8g_font_5x7);
+        u8g.drawStr(5, 55, "Sincronizado");
+        
+    } else {
+        u8g.drawStr(15, 30, "Aguardando");
+        u8g.drawStr(20, 40, "sincronizacao");
+        u8g.drawStr(25, 50, "NTP...");
+    }
+}
+
+// ============ VERIFICAÇÃO DE REDE ============
+
+bool checkLinkStatus() {
+    // Verificar se há link físico no Ethernet
+    // Ethernet.linkStatus() retorna: 0 = desconectado, 1 = 10Mbps, 2 = 100Mbps
+    int linkStatus = Ethernet.linkStatus();
+    
+    // Também verificar se há IP configurado (mais confiável)
+    IPAddress localIP = Ethernet.localIP();
+    bool hasIP = (localIP != IPAddress(0, 0, 0, 0));
+    
+    // Considerar link OK se tiver link físico OU se tiver IP configurado
+    return (linkStatus > 0) || hasIP;
+}
+
+bool checkInternetConnectivity() {
+    // Tentar conectar a um servidor confiável (Google DNS)
+    // O client.connect() já tem timeout interno (padrão ~5 segundos)
+    EthernetClient client;
+    IPAddress testServer(8, 8, 8, 8); // Google DNS
+    
+    // Tentar conectar na porta 53 (DNS)
+    // Se conseguir conectar, significa que há rota para internet
+    if (client.connect(testServer, 53)) {
+        client.stop();
+        return true;
+    }
+    
+    // Se não conectou, pode ser timeout ou sem rota
+    // Garantir que o cliente está fechado
+    if (client.connected()) {
+        client.stop();
+    }
+    
+    return false;
+}
+
+void checkNetworkStatus() {
+    // Verificar link (físico ou IP configurado)
+    hasLink = checkLinkStatus();
+    
+    if (hasLink) {
+        // Se tem link, verificar internet
+        hasInternet = checkInternetConnectivity();
+        
+        if (hasInternet) {
+            networkStatus = NET_CONNECTED;
+        } else {
+            networkStatus = NET_NO_INTERNET;
+        }
+    } else {
+        hasInternet = false;
+        networkStatus = NET_DISCONNECTED;
+    }
+}
+
+// ============ MONITORAMENTO DE ENERGIA ============
+
+void lerSensoresEnergia() {
+    // Ler sensores a cada SAMPLE_INTERVAL
+    if (millis() - lastSensorRead < SAMPLE_INTERVAL) {
+        return;
+    }
+    lastSensorRead = millis();
+    
+    // Ler estado atual dos sensores
+    // Ler estado dos pinos
+    // Com INPUT simples (sem pull-up/pull-down):
+    // - Se houver tensão (5V) conectada: HIGH
+    // - Se não houver tensão (flutuante): pode ler valores aleatórios
+    // IMPORTANTE: Use resistor pull-down externo (10kΩ) entre pino e GND para garantir LOW quando sem tensão
+    redeConcessionariaAtual = digitalRead(PIN_REDE_CONCESSIONARIA) == HIGH;
+    nobreakSaidaAtual = digitalRead(PIN_NOBREAK_SAIDA) == HIGH;
+}
+
+void processarMudancasEnergia() {
+    // Processar mudanças na rede concessionária
+    if (redeConcessionariaAtual != redeConcessionariaAnterior) {
+        // Mudança detectada - aplicar debounce
+        unsigned long agora = millis();
+        
+        if (agora - lastRedeChange >= DEBOUNCE_DELAY) {
+            // Mudança confirmada após debounce
+            if (redeConcessionariaAtual) {
+                // Restauração da rede
+                redeRestauracoes++;
+                Serial.println(F("\n[ENERGIA] ⚡ REDE CONCESSIONÁRIA RESTAURADA!"));
+                Serial.print(F("[INFO] Total de restaurações: "));
+                Serial.println(redeRestauracoes);
+            } else {
+                // Queda da rede
+                redeQuedas++;
+                Serial.println(F("\n[ENERGIA] ⚠️ QUEDA NA REDE CONCESSIONÁRIA!"));
+                Serial.print(F("[INFO] Total de quedas: "));
+                Serial.println(redeQuedas);
+            }
+            
+            redeConcessionariaAnterior = redeConcessionariaAtual;
+            lastRedeChange = agora;
+            
+            // TODO: Enviar notificação WhatsApp aqui
+        }
+    } else {
+        // Sem mudança - resetar timer de debounce
+        lastRedeChange = millis();
+    }
+    
+    // Processar mudanças no nobreak
+    if (nobreakSaidaAtual != nobreakSaidaAnterior) {
+        // Mudança detectada - aplicar debounce
+        unsigned long agora = millis();
+        
+        if (agora - lastNobreakChange >= DEBOUNCE_DELAY) {
+            // Mudança confirmada após debounce
+            if (nobreakSaidaAtual) {
+                // Restauração do nobreak
+                nobreakRestauracoes++;
+                Serial.println(F("\n[ENERGIA] ⚡ NOBREAK RESTAURADO!"));
+                Serial.print(F("[INFO] Total de restaurações: "));
+                Serial.println(nobreakRestauracoes);
+            } else {
+                // Queda do nobreak
+                nobreakQuedas++;
+                Serial.println(F("\n[ENERGIA] ⚠️ QUEDA NO NOBREAK!"));
+                Serial.print(F("[INFO] Total de quedas: "));
+                Serial.println(nobreakQuedas);
+            }
+            
+            nobreakSaidaAnterior = nobreakSaidaAtual;
+            lastNobreakChange = agora;
+            
+            // TODO: Enviar notificação WhatsApp aqui
+        }
+    } else {
+        // Sem mudança - resetar timer de debounce
+        lastNobreakChange = millis();
+    }
+}
+
+void showEnergiaScreen() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(25, 0, "ENERGIA");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    // Rede Concessionária
+    u8g.drawStr(5, 22, "Rede:");
+    if (redeConcessionariaAtual) {
+        u8g.drawStr(40, 22, "OK");
+        u8g.drawBox(55, 18, 6, 6); // Indicador verde
+    } else {
+        u8g.drawStr(40, 22, "FALTA");
+        u8g.drawFrame(55, 18, 6, 6); // Indicador vermelho
+    }
+    
+    // Nobreak
+    u8g.drawStr(5, 32, "Nobreak:");
+    if (nobreakSaidaAtual) {
+        u8g.drawStr(50, 32, "OK");
+        u8g.drawBox(65, 28, 6, 6); // Indicador verde
+    } else {
+        u8g.drawStr(50, 32, "FALTA");
+        u8g.drawFrame(65, 28, 6, 6); // Indicador vermelho
+    }
+    
+    // Estatísticas
+    u8g.drawStr(5, 45, "Quedas:");
+    char buffer[10];
+    sprintf(buffer, "R:%lu N:%lu", redeQuedas, nobreakQuedas);
+    u8g.drawStr(5, 55, buffer);
+}
+
+void showNetworkStatusScreen() {
+    u8g.setFont(u8g_font_6x10);
+    u8g.drawStr(15, 0, "REDE ETHERNET");
+    u8g.drawHLine(0, 10, 128);
+    
+    u8g.setFont(u8g_font_5x7);
+    
+    // Status do Link Ethernet (físico)
+    u8g.drawStr(5, 20, "Link Ethernet:");
+    if (hasLink) {
+        u8g.drawStr(75, 20, "OK");
+        u8g.drawBox(90, 16, 6, 6); // Indicador verde
+    } else {
+        u8g.drawStr(75, 20, "FALHA");
+        u8g.drawFrame(90, 16, 6, 6); // Indicador vermelho
+    }
+    
+    // Status da Internet
+    u8g.drawStr(5, 30, "Internet:");
+    if (hasInternet) {
+        u8g.drawStr(55, 30, "CONECTADO");
+        u8g.drawBox(110, 26, 6, 6); // Indicador verde
+    } else if (hasLink) {
+        u8g.drawStr(55, 30, "SEM ACESSO");
+        u8g.drawFrame(110, 26, 6, 6); // Indicador amarelo
+    } else {
+        u8g.drawStr(55, 30, "INDISPONIVEL");
+        u8g.drawFrame(110, 26, 6, 6); // Indicador vermelho
+    }
+    
+    // IP atual
+    IPAddress ip = Ethernet.localIP();
+    if (ip != IPAddress(0, 0, 0, 0)) {
+        char ipStr[20];
+        sprintf(ipStr, "IP: %d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+        u8g.drawStr(5, 40, ipStr);
+    } else {
+        u8g.drawStr(5, 40, "IP: Nao configurado");
+    }
+    
+    // Gateway (se configurado)
+    IPAddress gw = Ethernet.gatewayIP();
+    if (gw != IPAddress(0, 0, 0, 0)) {
+        char gwStr[20];
+        sprintf(gwStr, "GW: %d.%d.%d.%d", gw[0], gw[1], gw[2], gw[3]);
+        u8g.drawStr(5, 50, gwStr);
+    }
+    
+    // Status da rede elétrica (separado)
+    u8g.drawStr(5, 60, "Rede Eletrica:");
+    if (redeConcessionariaAtual) {
+        u8g.drawStr(85, 60, "OK");
+    } else {
+        u8g.drawStr(85, 60, "FALTA");
+    }
+}
+
+// ============ SERVIDOR HTTP ============
+
+// Função removida - autenticação agora é feita em handleHTTPRequest
+
+void sendHTTPAuthRequest(EthernetClient& client) {
+    client.println(F("HTTP/1.1 401 Unauthorized"));
+    client.println(F("WWW-Authenticate: Basic realm=\"Sentinela Config\""));
+    client.println(F("Content-Type: text/html"));
+    client.println(F("Connection: close"));
+    client.println();
+    
+    client.println(F("<!DOCTYPE html><html><head>"));
+    client.println(F("<title>401 - Acesso Negado</title>"));
+    client.println(F("<meta charset='UTF-8'>"));
+    client.println(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    sendCSS(client);
+    client.println(F("</head><body>"));
+    
+    client.println(F("<div class='header'>"));
+    client.println(F("<h1>SENTINELA IS-2560</h1>"));
+    client.println(F("</div>"));
+    
+    client.println(F("<div class='container'>"));
+    client.println(F("<div class='card' style='text-align: center; padding: 40px;'>"));
+    client.println(F("<h2 style='color: #dc3545; font-size: 36px; margin-bottom: 20px;'>🔒 401</h2>"));
+    client.println(F("<p style='font-size: 18px; color: #6c757d; margin-bottom: 15px;'>Acesso Negado</p>"));
+    client.println(F("<p style='color: #856404; background: #fff3cd; padding: 15px; border-radius: 5px; border-left: 4px solid #ffc107; margin: 20px 0;'>"));
+    client.println(F("Autenticação necessária. Por favor, informe usuário e senha."));
+    client.println(F("</p>"));
+    client.println(F("<p style='color: #2c3e50; margin-top: 30px;'><strong>Usuário:</strong> admin (ou deixe vazio)<br>"));
+    client.println(F("<strong>Senha:</strong> sentinel@2560</p>"));
+    client.println(F("</div></div>"));
+    
+    client.println(F("</body></html>"));
+}
+
+void handleHTTPRequest(EthernetClient& client) {
+    String request = "";
+    String authHeader = "";
+    bool authFound = false;
+    
+    // Ler requisição completa
+    while (client.available()) {
+        String line = client.readStringUntil('\n');
+        line.trim();
+        request += line + "\n";
+        
+        // Procurar cabeçalho de autenticação
+        if (line.startsWith("Authorization: Basic ")) {
+            authHeader = line.substring(21);
+            authFound = true;
+        }
+        
+        // Fim dos cabeçalhos
+        if (line.length() == 0) break;
+        
+        if (request.length() > 500) break; // Limitar tamanho
+    }
+    
+    // Verificar autenticação
+    // Base64 de "admin:sentinel@2560" = "YWRtaW46c2VudGluZWxAMjU2MA=="
+    // Base64 de ":sentinel@2560" (sem user) = "OnNlbnRpbmVsQDI1NjA="
+    if (!authFound || (authHeader != "YWRtaW46c2VudGluZWxAMjU2MA==" && authHeader != "OnNlbnRpbmVsQDI1NjA=")) {
+        sendHTTPAuthRequest(client);
+        return;
+    }
+    
+    // Processar requisição
+    if (request.indexOf("GET / ") >= 0 || request.indexOf("GET /index") >= 0) {
+        sendDashboardPage(client);
+    } else if (request.indexOf("GET /config") >= 0) {
+        sendConfigPage(client);
+    } else if (request.indexOf("POST /config") >= 0) {
+        processConfigPost(client, request);
+    } else if (request.indexOf("GET /api/status") >= 0) {
+        sendAPIStatus(client);
+    } else {
+        send404Page(client);
+    }
+}
+
+void sendCSS(EthernetClient& client) {
+    client.println(F("<style>"));
+    client.println(F("* { margin: 0; padding: 0; box-sizing: border-box; }"));
+    client.println(F("body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f5f5f5; color: #333; }"));
+    client.println(F(".header { background: #0066cc; color: white; padding: 15px 20px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }"));
+    client.println(F(".header h1 { font-size: 24px; font-weight: 600; }"));
+    client.println(F(".header .subtitle { font-size: 14px; opacity: 0.9; margin-top: 5px; }"));
+    client.println(F(".nav { background: #2c3e50; padding: 10px 20px; }"));
+    client.println(F(".nav a { color: white; text-decoration: none; margin-right: 20px; padding: 8px 15px; display: inline-block; border-radius: 3px; }"));
+    client.println(F(".nav a:hover { background: #34495e; }"));
+    client.println(F(".nav a.active { background: #0066cc; }"));
+    client.println(F(".container { max-width: 1200px; margin: 20px auto; padding: 0 20px; }"));
+    client.println(F(".card { background: white; border-radius: 8px; padding: 20px; margin-bottom: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }"));
+    client.println(F(".card h2 { color: #0066cc; font-size: 20px; margin-bottom: 15px; border-bottom: 2px solid #e0e0e0; padding-bottom: 10px; }"));
+    client.println(F(".info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 15px; }"));
+    client.println(F(".info-item { padding: 15px; background: #f8f9fa; border-left: 4px solid #0066cc; border-radius: 4px; }"));
+    client.println(F(".info-item strong { color: #2c3e50; display: block; margin-bottom: 5px; font-size: 14px; }"));
+    client.println(F(".info-item span { color: #0066cc; font-size: 16px; font-weight: 600; }"));
+    client.println(F(".status-badge { display: inline-block; padding: 5px 12px; border-radius: 20px; font-size: 12px; font-weight: 600; }"));
+    client.println(F(".status-ok { background: #d4edda; color: #155724; }"));
+    client.println(F(".status-warn { background: #fff3cd; color: #856404; }"));
+    client.println(F(".btn { display: inline-block; padding: 10px 20px; background: #0066cc; color: white; text-decoration: none; border-radius: 5px; margin: 5px; transition: background 0.3s; }"));
+    client.println(F(".btn:hover { background: #0052a3; }"));
+    client.println(F(".btn-secondary { background: #6c757d; }"));
+    client.println(F(".btn-secondary:hover { background: #5a6268; }"));
+    client.println(F("table { width: 100%; border-collapse: collapse; margin-top: 15px; }"));
+    client.println(F("table th { background: #0066cc; color: white; padding: 12px; text-align: left; }"));
+    client.println(F("table td { padding: 12px; border-bottom: 1px solid #e0e0e0; }"));
+    client.println(F("table tr:hover { background: #f8f9fa; }"));
+    client.println(F(".footer { text-align: center; padding: 20px; color: #6c757d; font-size: 12px; }"));
+    client.println(F("form { margin: 20px 0; }"));
+    client.println(F(".form-group { margin-bottom: 15px; }"));
+    client.println(F(".form-group label { display: block; margin-bottom: 5px; color: #2c3e50; font-weight: 600; }"));
+    client.println(F(".form-group input, .form-group select { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; }"));
+    client.println(F(".form-group input:focus, .form-group select:focus { outline: none; border-color: #0066cc; }"));
+    client.println(F(".form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; }"));
+    client.println(F(".alert { padding: 15px; border-radius: 5px; margin: 15px 0; }"));
+    client.println(F(".alert-success { background: #d4edda; color: #155724; border-left: 4px solid #28a745; }"));
+    client.println(F(".alert-error { background: #f8d7da; color: #721c24; border-left: 4px solid #dc3545; }"));
+    client.println(F(".section { margin-bottom: 30px; }"));
+    client.println(F(".section-title { color: #0066cc; font-size: 18px; margin-bottom: 15px; padding-bottom: 10px; border-bottom: 2px solid #e0e0e0; }"));
+    client.println(F("@media (max-width: 768px) { .info-grid { grid-template-columns: 1fr; } .form-row { grid-template-columns: 1fr; } }"));
+    client.println(F("</style>"));
+}
+
+void sendDashboardPage(EthernetClient& client) {
+    client.println(F("HTTP/1.1 200 OK"));
+    client.println(F("Content-Type: text/html"));
+    client.println(F("Connection: close"));
+    client.println();
+    
+    client.println(F("<!DOCTYPE html><html><head>"));
+    client.println(F("<title>Sentinela - Dashboard</title>"));
+    client.println(F("<meta charset='UTF-8'>"));
+    client.println(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    sendCSS(client);
+    client.println(F("</head><body>"));
+    
+    // Header
+    client.println(F("<div class='header'>"));
+    client.println(F("<h1>SENTINELA IS-2560</h1>"));
+    client.println(F("<div class='subtitle'>Sistema de Monitoramento de Energia - Innersoft Tecnologia</div>"));
+    client.println(F("</div>"));
+    
+    // Navigation
+    client.println(F("<div class='nav'>"));
+    client.println(F("<a href='/' class='active'>Dashboard</a>"));
+    client.println(F("<a href='/config'>Configurações</a>"));
+    client.println(F("<a href='/api/status'>API</a>"));
+    client.println(F("</div>"));
+    
+    // Container
+    client.println(F("<div class='container'>"));
+    
+    // Status Card
+    client.println(F("<div class='card'>"));
+    client.println(F("<h2>Status do Sistema</h2>"));
+    client.println(F("<div class='info-grid'>"));
+    
+    // EEPROM
+    client.println(F("<div class='info-item'>"));
+    client.println(F("<strong>EEPROM</strong>"));
+    client.print(F("<span class='status-badge "));
+    client.print(configLoaded ? F("status-ok") : F("status-warn"));
+    client.print(F("'>"));
+    client.print(configLoaded ? F("Configurado") : F("Padrão"));
+    client.println(F("</span></div>"));
+    
+    // Rede
+    client.println(F("<div class='info-item'>"));
+    client.println(F("<strong>Rede</strong>"));
+    client.print(F("<span>"));
+    client.print(config.network.useDHCP ? F("DHCP") : F("IP Estático"));
+    if (!config.network.useDHCP) {
+        client.print(F(" - "));
+        for (int i = 0; i < 4; i++) {
+            client.print(config.network.ip[i]);
+            if (i < 3) client.print('.');
+        }
+    }
+    client.println(F("</span></div>"));
+    
+    // Contatos
+    int contactCount = 0;
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        if (strlen(config.contacts[i].phone) > 0) contactCount++;
+    }
+    client.println(F("<div class='info-item'>"));
+    client.println(F("<strong>Contatos WhatsApp</strong>"));
+    client.print(F("<span>"));
+    client.print(contactCount);
+    client.print(F("/"));
+    client.print(MAX_CONTACTS);
+    client.println(F("</span></div>"));
+    
+    // Heartbeat
+    client.println(F("<div class='info-item'>"));
+    client.println(F("<strong>Heartbeat</strong>"));
+    client.print(F("<span>"));
+    client.print(config.heartbeatInterval / 1000);
+    client.println(F(" segundos</span></div>"));
+    
+    client.println(F("</div></div>")); // Fecha info-grid e card
+    
+    // Contatos Card (se houver)
+    if (contactCount > 0) {
+        client.println(F("<div class='card'>"));
+        client.println(F("<h2>Contatos Cadastrados</h2>"));
+        client.println(F("<table>"));
+        client.println(F("<tr><th>#</th><th>Telefone</th><th>Nome</th></tr>"));
+        int idx = 1;
+        for (int i = 0; i < MAX_CONTACTS; i++) {
+            if (strlen(config.contacts[i].phone) > 0) {
+                client.print(F("<tr><td>"));
+                client.print(idx++);
+                client.print(F("</td><td>"));
+                client.print(config.contacts[i].phone);
+                client.print(F("</td><td>"));
+                client.print(config.contacts[i].name);
+                client.println(F("</td></tr>"));
+            }
+        }
+        client.println(F("</table></div>"));
+    }
+    
+    client.println(F("</div>")); // Fecha container
+    
+    // Footer
+    client.println(F("<div class='footer'>"));
+    client.println(F("Sentinela IS-2560 &copy; 2025 - Innersoft Tecnologia"));
+    client.println(F("</div>"));
+    
+    client.println(F("</body></html>"));
+}
+
+void sendConfigPage(EthernetClient& client) {
+    // Sempre tentar carregar dados da EEPROM antes de exibir a página
+    // Isso garante que os valores exibidos sejam os mais recentes salvos
+    bool loaded = loadConfigFromEEPROM();
+    if (loaded) {
+        configLoaded = true;
+        configChanged = false;
+        Serial.println(F("[WEB] Dados carregados da EEPROM para exibição"));
+    } else {
+        Serial.println(F("[WEB] EEPROM não disponível, usando valores atuais"));
+    }
+    
+    client.println(F("HTTP/1.1 200 OK"));
+    client.println(F("Content-Type: text/html"));
+    client.println(F("Connection: close"));
+    client.println();
+    
+    client.println(F("<!DOCTYPE html><html><head>"));
+    client.println(F("<title>Sentinela - Configurações</title>"));
+    client.println(F("<meta charset='UTF-8'>"));
+    client.println(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    sendCSS(client);
+    client.println(F("</head><body>"));
+    
+    // Header
+    client.println(F("<div class='header'>"));
+    client.println(F("<h1>SENTINELA IS-2560</h1>"));
+    client.println(F("<div class='subtitle'>Sistema de Monitoramento de Energia - Innersoft Tecnologia</div>"));
+    client.println(F("</div>"));
+    
+    // Navigation
+    client.println(F("<div class='nav'>"));
+    client.println(F("<a href='/'>Dashboard</a>"));
+    client.println(F("<a href='/config' class='active'>Configurações</a>"));
+    client.println(F("<a href='/api/status'>API</a>"));
+    client.println(F("</div>"));
+    
+    // Container
+    client.println(F("<div class='container'>"));
+    
+    // Formulário principal
+    client.println(F("<form method='POST' action='/config'>"));
+    
+    // Seção 1: Rede
+    client.println(F("<div class='card section'>"));
+    client.println(F("<h2 class='section-title'>🌐 Configuração de Rede</h2>"));
+    client.println(F("<div class='form-group'>"));
+    client.println(F("<label>Modo de Rede:</label>"));
+    client.print(F("<select name='network_mode'>"));
+    client.print(F("<option value='dhcp'"));
+    if (config.network.useDHCP) client.print(F(" selected"));
+    client.println(F(">DHCP (Automático)</option>"));
+    client.print(F("<option value='static'"));
+    if (!config.network.useDHCP) client.print(F(" selected"));
+    client.println(F(">IP Estático</option>"));
+    client.println(F("</select>"));
+    client.println(F("</div>"));
+    
+    client.println(F("<div id='static_ip' style='display: "));
+    client.print(config.network.useDHCP ? F("none") : F("block"));
+    client.println(F(";'>"));
+    client.println(F("<div class='form-row'>"));
+    client.println(F("<div class='form-group'><label>IP:</label>"));
+    client.print(F("<input type='text' name='ip' value='"));
+    client.print(config.network.ip[0]);
+    client.print('.');
+    client.print(config.network.ip[1]);
+    client.print('.');
+    client.print(config.network.ip[2]);
+    client.print('.');
+    client.print(config.network.ip[3]);
+    client.println(F("' placeholder='192.168.1.100'></div>"));
+    
+    client.println(F("<div class='form-group'><label>Gateway:</label>"));
+    client.print(F("<input type='text' name='gateway' value='"));
+    client.print(config.network.gateway[0]);
+    client.print('.');
+    client.print(config.network.gateway[1]);
+    client.print('.');
+    client.print(config.network.gateway[2]);
+    client.print('.');
+    client.print(config.network.gateway[3]);
+    client.println(F("' placeholder='192.168.1.1'></div>"));
+    client.println(F("</div>"));
+    
+    client.println(F("<div class='form-row'>"));
+    client.println(F("<div class='form-group'><label>Subnet:</label>"));
+    client.print(F("<input type='text' name='subnet' value='"));
+    client.print(config.network.subnet[0]);
+    client.print('.');
+    client.print(config.network.subnet[1]);
+    client.print('.');
+    client.print(config.network.subnet[2]);
+    client.print('.');
+    client.print(config.network.subnet[3]);
+    client.println(F("' placeholder='255.255.255.0'></div>"));
+    
+    client.println(F("<div class='form-group'><label>DNS:</label>"));
+    client.print(F("<input type='text' name='dns' value='"));
+    client.print(config.network.dns[0]);
+    client.print('.');
+    client.print(config.network.dns[1]);
+    client.print('.');
+    client.print(config.network.dns[2]);
+    client.print('.');
+    client.print(config.network.dns[3]);
+    client.println(F("' placeholder='8.8.8.8'></div>"));
+    client.println(F("</div></div>"));
+    client.println(F("</div>"));
+    
+    // Seção 2: Contatos WhatsApp
+    client.println(F("<div class='card section'>"));
+    client.println(F("<h2 class='section-title'>📱 Contatos WhatsApp</h2>"));
+    for (int i = 0; i < MAX_CONTACTS; i++) {
+        client.print(F("<div class='form-row'>"));
+        client.print(F("<div class='form-group'><label>Contato "));
+        client.print(i + 1);
+        client.println(F(" - Telefone:</label>"));
+        client.print(F("<input type='text' name='contact_phone_"));
+        client.print(i);
+        client.print(F("' value='"));
+        client.print(config.contacts[i].phone);
+        client.println(F("' placeholder='11987654321' maxlength='11'></div>"));
+        
+        client.print(F("<div class='form-group'><label>Contato "));
+        client.print(i + 1);
+        client.println(F(" - Nome:</label>"));
+        client.print(F("<input type='text' name='contact_name_"));
+        client.print(i);
+        client.print(F("' value='"));
+        client.print(config.contacts[i].name);
+        client.println(F("' placeholder='Nome do contato' maxlength='50'></div>"));
+        client.println(F("</div>"));
+    }
+    client.println(F("</div>"));
+    
+    // Seção 3: Dados da Empresa
+    client.println(F("<div class='card section'>"));
+    client.println(F("<h2 class='section-title'>🏢 Dados da Empresa</h2>"));
+    client.println(F("<div class='form-group'>"));
+    client.println(F("<label>CPF ou CNPJ:</label>"));
+    client.print(F("<input type='text' name='empresa_cpfcnpj' value='"));
+    client.print(config.empresaCpfCnpj);
+    client.println(F("' placeholder='00000000000 ou 00000000000000' maxlength='18'>"));
+    client.println(F("</div>"));
+    client.println(F("<div class='form-group'>"));
+    client.println(F("<label>Nome ou Razão Social:</label>"));
+    client.print(F("<input type='text' name='empresa_nome' value='"));
+    client.print(config.empresaNome);
+    client.println(F("' placeholder='Nome da empresa ou razão social' maxlength='100'>"));
+    client.println(F("</div>"));
+    client.println(F("</div>"));
+    
+    // Seção 4: API/Webhook
+    client.println(F("<div class='card section'>"));
+    client.println(F("<h2 class='section-title'>🔗 API/Webhook</h2>"));
+    client.println(F("<div class='form-group'>"));
+    client.println(F("<label>URL do Webhook:</label>"));
+    client.print(F("<input type='text' name='webhook_url' value='"));
+    client.print(config.webhookUrl);
+    client.println(F("' placeholder='https://chatfacil.net.br/api/sendText' maxlength='128'>"));
+    client.println(F("</div>"));
+    client.println(F("<div class='form-group'>"));
+    client.println(F("<label>API Key:</label>"));
+    client.print(F("<input type='password' name='api_key' value='"));
+    client.print(config.apiKey);
+    client.println(F("' placeholder='Sua chave de API' maxlength='64'>"));
+    client.println(F("</div>"));
+    client.println(F("</div>"));
+    
+    // Seção 5: Heartbeat
+    client.println(F("<div class='card section'>"));
+    client.println(F("<h2 class='section-title'>💓 Heartbeat</h2>"));
+    client.println(F("<div class='form-group'>"));
+    client.println(F("<label>Intervalo (segundos):</label>"));
+    client.print(F("<input type='number' name='heartbeat' value='"));
+    client.print(config.heartbeatInterval / 1000);
+    client.println(F("' min='1' max='3600' placeholder='300'>"));
+    client.println(F("<small style='color: #6c757d;'>Intervalo entre heartbeats (1 a 3600 segundos)</small>"));
+    client.println(F("</div>"));
+    client.println(F("</div>"));
+    
+    // Seção 6: Fuso Horário
+    client.println(F("<div class='card section'>"));
+    client.println(F("<h2 class='section-title'>🕐 Fuso Horário</h2>"));
+    client.println(F("<div class='form-group'>"));
+    client.println(F("<label>Fuso Horário do Brasil:</label>"));
+    client.println(F("<select name='timezone'>"));
+    
+    // Opções de fuso horário do Brasil
+    int currentTz = config.timezoneOffset;
+    client.print(F("<option value='-2'"));
+    if (currentTz == -2) client.print(F(" selected"));
+    client.println(F(">Fernando de Noronha (UTC-2)</option>"));
+    
+    client.print(F("<option value='-3'"));
+    if (currentTz == -3) client.print(F(" selected"));
+    client.println(F(">Brasília - Horário de Brasília (UTC-3)</option>"));
+    
+    client.print(F("<option value='-4'"));
+    if (currentTz == -4) client.print(F(" selected"));
+    client.println(F(">Manaus - Amazonas (UTC-4)</option>"));
+    
+    client.print(F("<option value='-5'"));
+    if (currentTz == -5) client.print(F(" selected"));
+    client.println(F(">Rio Branco - Acre (UTC-5)</option>"));
+    
+    client.println(F("</select>"));
+    client.println(F("</div>"));
+    client.println(F("</div>"));
+    
+    // Botões de ação
+    client.println(F("<div class='card'>"));
+    client.print(F("<p style='color: #6c757d; margin-bottom: 15px;'>Status: "));
+    if (configLoaded) {
+        client.println(F("<span style='color: #28a745; font-weight: 600;'>✓ Configuração carregada da EEPROM</span></p>"));
+    } else {
+        client.println(F("<span style='color: #ffc107; font-weight: 600;'>⚠ Usando configuração padrão (EEPROM não configurada)</span></p>"));
+    }
+    if (configChanged) {
+        client.println(F("<p style='color: #856404; background: #fff3cd; padding: 10px; border-radius: 5px; margin-bottom: 15px;'>"));
+        client.println(F("⚠️ Há alterações não salvas. Clique em 'Salvar' para gravar na EEPROM."));
+        client.println(F("</p>"));
+    }
+    client.println(F("<div style='display: flex; gap: 10px; flex-wrap: wrap;'>"));
+    client.println(F("<button type='submit' name='action' value='save' class='btn'>💾 Salvar na EEPROM</button>"));
+    client.println(F("<button type='submit' name='action' value='load' class='btn btn-secondary'>📥 Recarregar da EEPROM</button>"));
+    client.println(F("<button type='submit' name='action' value='reset' class='btn btn-secondary'>🔄 Reset para Padrões</button>"));
+    client.println(F("</div>"));
+    client.println(F("</div>"));
+    
+    client.println(F("</form>"));
+    
+    // JavaScript para mostrar/ocultar IP estático
+    client.println(F("<script>"));
+    client.println(F("document.querySelector('[name=network_mode]').addEventListener('change', function() {"));
+    client.println(F("  document.getElementById('static_ip').style.display = this.value === 'static' ? 'block' : 'none';"));
+    client.println(F("});"));
+    client.println(F("</script>"));
+    
+    client.println(F("</div>")); // Fecha container
+    
+    // Footer
+    client.println(F("<div class='footer'>"));
+    client.println(F("Sentinela IS-2560 &copy; 2025 - Innersoft Tecnologia"));
+    client.println(F("</div>"));
+    
+    client.println(F("</body></html>"));
+}
+
+void processConfigPost(EthernetClient& client, String& request) {
+    // Ler Content-Length
+    int contentLength = 0;
+    int contentLengthPos = request.indexOf("Content-Length: ");
+    if (contentLengthPos >= 0) {
+        String lengthStr = request.substring(contentLengthPos + 16);
+        lengthStr = lengthStr.substring(0, lengthStr.indexOf('\n'));
+        lengthStr.trim();
+        contentLength = lengthStr.toInt();
+    }
+    
+    // Ler body do POST
+    String body = "";
+    int bodyStart = request.indexOf("\r\n\r\n");
+    if (bodyStart >= 0) {
+        body = request.substring(bodyStart + 4);
+    }
+    
+    // Ler dados restantes se necessário (aguardar um pouco para dados chegarem)
+    delay(100);
+    unsigned long timeout = millis() + 2000;
+    while (client.available() && body.length() < contentLength && millis() < timeout) {
+        char c = client.read();
+        if (c >= 32 || c == '\n' || c == '\r') { // Ignorar caracteres de controle inválidos
+            body += c;
+        }
+    }
+    
+    // Parsear dados do formulário
+    String action = "";
+    bool success = false;
+    String errorMsg = "";
+    
+    // Processar cada campo
+    int pos = 0;
+    while (pos < body.length()) {
+        int ampPos = body.indexOf('&', pos);
+        String pair = (ampPos > 0) ? body.substring(pos, ampPos) : body.substring(pos);
+        pos = (ampPos > 0) ? ampPos + 1 : body.length();
+        
+        int eqPos = pair.indexOf('=');
+        if (eqPos > 0) {
+            String key = pair.substring(0, eqPos);
+            String value = pair.substring(eqPos + 1);
+            // Decodificar URL encoding básico
+            value.replace("+", " ");
+            value.replace("%3A", ":");
+            value.replace("%2F", "/");
+            value.replace("%3F", "?");
+            value.replace("%3D", "=");
+            value.replace("%26", "&");
+            
+            // Processar campos
+            if (key == "action") {
+                action = value;
+            } else if (key == "network_mode") {
+                config.network.useDHCP = (value == "dhcp");
+                configChanged = true;
+            } else if (key == "ip") {
+                parseIPAddress(value, config.network.ip);
+                configChanged = true;
+            } else if (key == "gateway") {
+                parseIPAddress(value, config.network.gateway);
+                configChanged = true;
+            } else if (key == "subnet") {
+                parseIPAddress(value, config.network.subnet);
+                configChanged = true;
+            } else if (key == "dns") {
+                parseIPAddress(value, config.network.dns);
+                configChanged = true;
+            } else if (key.startsWith("contact_phone_")) {
+                int idx = key.substring(14).toInt();
+                if (idx >= 0 && idx < MAX_CONTACTS) {
+                    value.toCharArray(config.contacts[idx].phone, sizeof(config.contacts[idx].phone));
+                    configChanged = true;
+                }
+            } else if (key.startsWith("contact_name_")) {
+                int idx = key.substring(13).toInt();
+                if (idx >= 0 && idx < MAX_CONTACTS) {
+                    value.toCharArray(config.contacts[idx].name, sizeof(config.contacts[idx].name));
+                    configChanged = true;
+                }
+            } else if (key == "webhook_url") {
+                value.toCharArray(config.webhookUrl, sizeof(config.webhookUrl));
+                configChanged = true;
+            } else if (key == "api_key") {
+                value.toCharArray(config.apiKey, sizeof(config.apiKey));
+                configChanged = true;
+            } else if (key == "heartbeat") {
+                unsigned long seconds = value.toInt();
+                if (seconds > 0 && seconds <= 3600) {
+                    config.heartbeatInterval = seconds * 1000;
+                    configChanged = true;
+                }
+            } else if (key == "timezone") {
+                int tz = value.toInt();
+                // Validar apenas fusos do Brasil
+                if (tz == -2 || tz == -3 || tz == -4 || tz == -5) {
+                    config.timezoneOffset = tz;
+                    configChanged = true;
+                }
+            } else if (key == "empresa_cpfcnpj") {
+                value.toCharArray(config.empresaCpfCnpj, sizeof(config.empresaCpfCnpj));
+                configChanged = true;
+            } else if (key == "empresa_nome") {
+                value.toCharArray(config.empresaNome, sizeof(config.empresaNome));
+                configChanged = true;
+            }
+        }
+    }
+    
+    // Executar ação
+    if (action == "save") {
+        // Aplicar todas as configurações do formulário antes de salvar
+        saveConfigToEEPROM();
+        configLoaded = true;
+        configChanged = false;
+        success = true;
+    } else if (action == "load") {
+        // Carregar da EEPROM e descartar mudanças não salvas
+        configLoaded = loadConfigFromEEPROM();
+        if (configLoaded) {
+            configChanged = false;
+            success = true;
+            // Atualizar display após carregar
+            updateDisplay();
+        } else {
+            success = false;
+            errorMsg = "Falha ao carregar da EEPROM. Verifique se há configuração válida salva.";
+        }
+    } else if (action == "reset") {
+        // Resetar para padrões (não salva automaticamente)
+        setDefaultConfig();
+        configLoaded = false;
+        configChanged = true;
+        success = true;
+        errorMsg = "Configuração resetada para padrões. Clique em 'Salvar' para gravar na EEPROM.";
+    } else {
+        // Apenas atualizar valores em memória (não salvar ainda)
+        configChanged = true;
+        success = true;
+        errorMsg = "Configuração atualizada em memória. Clique em 'Salvar' para gravar na EEPROM.";
+    }
+    
+    // Enviar resposta
+    sendConfigResponse(client, success, errorMsg, action);
+}
+
+void parseIPAddress(String ipStr, byte* ip) {
+    int parts[4];
+    int partIdx = 0;
+    int lastPos = 0;
+    
+    for (int i = 0; i <= ipStr.length() && partIdx < 4; i++) {
+        if (i == ipStr.length() || ipStr.charAt(i) == '.') {
+            parts[partIdx++] = ipStr.substring(lastPos, i).toInt();
+            lastPos = i + 1;
+        }
+    }
+    
+    if (partIdx == 4) {
+        for (int i = 0; i < 4; i++) {
+            ip[i] = parts[i];
+        }
+    }
+}
+
+void sendConfigResponse(EthernetClient& client, bool success, String errorMsg, String action) {
+    client.println(F("HTTP/1.1 200 OK"));
+    client.println(F("Content-Type: text/html"));
+    client.println(F("Connection: close"));
+    client.println();
+    
+    client.println(F("<!DOCTYPE html><html><head>"));
+    client.println(F("<title>Sentinela - Configurações</title>"));
+    client.println(F("<meta charset='UTF-8'>"));
+    client.println(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    client.println(F("<meta http-equiv='refresh' content='2;url=/config'>"));
+    sendCSS(client);
+    client.println(F("</head><body>"));
+    
+    // Header
+    client.println(F("<div class='header'>"));
+    client.println(F("<h1>SENTINELA IS-2560</h1>"));
+    client.println(F("</div>"));
+    
+    // Navigation
+    client.println(F("<div class='nav'>"));
+    client.println(F("<a href='/'>Dashboard</a>"));
+    client.println(F("<a href='/config' class='active'>Configurações</a>"));
+    client.println(F("</div>"));
+    
+    // Container
+    client.println(F("<div class='container'>"));
+    client.println(F("<div class='card'>"));
+    
+    if (success) {
+        client.println(F("<div class='alert alert-success'>"));
+        if (action == "save") {
+            client.println(F("<strong>✓ Sucesso!</strong> Configuração salva na EEPROM."));
+        } else if (action == "load") {
+            client.println(F("<strong>✓ Sucesso!</strong> Configuração carregada da EEPROM."));
+        } else if (action == "reset") {
+            client.println(F("<strong>✓ Sucesso!</strong> Configuração resetada para padrões."));
+        } else {
+            client.println(F("<strong>✓ Sucesso!</strong> Configuração atualizada."));
+        }
+        client.println(F("</div>"));
+    } else {
+        client.println(F("<div class='alert alert-error'>"));
+        client.print(F("<strong>✗ Erro!</strong> "));
+        if (errorMsg.length() > 0) {
+            client.print(errorMsg);
+        } else {
+            client.print(F("Falha ao processar configuração."));
+        }
+        client.println(F("</div>"));
+    }
+    
+    client.println(F("<p>Redirecionando para página de configurações...</p>"));
+    client.println(F("<p><a href='/config' class='btn'>Voltar agora</a></p>"));
+    client.println(F("</div></div>"));
+    
+    // Footer
+    client.println(F("<div class='footer'>"));
+    client.println(F("Sentinela IS-2560 &copy; 2025 - Innersoft Tecnologia"));
+    client.println(F("</div>"));
+    
+    client.println(F("</body></html>"));
+}
+
+void sendAPIStatus(EthernetClient& client) {
+    client.println(F("HTTP/1.1 200 OK"));
+    client.println(F("Content-Type: application/json"));
+    client.println(F("Connection: close"));
+    client.println();
+    
+    client.print(F("{\"status\":\"ok\",\"configLoaded\":"));
+    client.print(configLoaded ? F("true") : F("false"));
+    client.print(F(",\"network\":\""));
+    client.print(config.network.useDHCP ? F("DHCP") : F("STATIC"));
+    client.println(F("\"}"));
+}
+
+void send404Page(EthernetClient& client) {
+    client.println(F("HTTP/1.1 404 Not Found"));
+    client.println(F("Content-Type: text/html"));
+    client.println(F("Connection: close"));
+    client.println();
+    
+    client.println(F("<!DOCTYPE html><html><head>"));
+    client.println(F("<title>404 - Página não encontrada</title>"));
+    client.println(F("<meta charset='UTF-8'>"));
+    client.println(F("<meta name='viewport' content='width=device-width, initial-scale=1'>"));
+    sendCSS(client);
+    client.println(F("</head><body>"));
+    
+    client.println(F("<div class='header'>"));
+    client.println(F("<h1>SENTINELA IS-2560</h1>"));
+    client.println(F("</div>"));
+    
+    client.println(F("<div class='container'>"));
+    client.println(F("<div class='card' style='text-align: center; padding: 40px;'>"));
+    client.println(F("<h2 style='color: #dc3545; font-size: 48px; margin-bottom: 20px;'>404</h2>"));
+    client.println(F("<p style='font-size: 18px; color: #6c757d; margin-bottom: 30px;'>Página não encontrada</p>"));
+    client.println(F("<a href='/' class='btn'>← Voltar ao Dashboard</a>"));
+    client.println(F("</div></div>"));
+    
+    client.println(F("</body></html>"));
+}
+
+void toggleViewMode() {
+    viewMode = !viewMode;
+    viewScreen = 0;
+    lastViewUpdate = millis();
+    
+    if (viewMode) {
+        Serial.println(F("\n[INFO] Modo de visualização no display ATIVADO"));
+        Serial.println(F("[INFO] As configurações serão exibidas em 5 telas"));
+        Serial.println(F("[INFO] Use [V] novamente para desativar"));
+    } else {
+        Serial.println(F("\n[INFO] Modo de visualização no display DESATIVADO"));
+    }
+    
+    updateDisplay();
+}
+
+// ============ SETUP E LOOP ============
+
+void setup() {
+    // Aguardar um pouco para permitir que o bootloader termine
+    delay(100);
+    
+    Serial.begin(9600);
+    
+    // Aguardar conexão serial ou timeout (para não bloquear upload)
+    unsigned long serialTimeout = millis() + 2000;
+    while (!Serial && millis() < serialTimeout) {
+        delay(10);
+    }
+    
+    delay(500); // Pequeno delay adicional
+
+    Serial.println(F("\n\n"));
+    Serial.println(F("╔════════════════════════════════════════════════╗"));
+    Serial.println(F("║  SENTINELA - Gerenciador de Configuração       ║"));
+    Serial.println(F("║  Versão 1.0 - 22/11/2025                       ║"));
+    Serial.println(F("╚════════════════════════════════════════════════╝"));
+    Serial.println();
+
+    // Configurar pinos dos sensores de energia
+    // Configurar pinos como INPUT
+    // IMPORTANTE: Para funcionar corretamente, use resistor pull-down externo (10kΩ entre pino e GND)
+    // OU use INPUT_PULLUP e conecte o sinal através de um resistor (1kΩ) e inverta a lógica
+    // 
+    // Opção 1 (recomendada): INPUT com pull-down externo
+    // - Sem tensão: pino em LOW (0V)
+    // - Com tensão (5V): pino em HIGH (5V)
+    // - Conecte: 5V -> Resistor 1kΩ -> Pino, e Resistor 10kΩ entre Pino e GND
+    //
+    // Opção 2: INPUT_PULLUP (lógica invertida)
+    // - Sem tensão: pino em HIGH (pull-up interno)
+    // - Com tensão (5V direto): pino em HIGH (mas pode danificar sem resistor)
+    // 
+    // Usando INPUT simples - requer pull-down externo ou resistor limitador
+    pinMode(PIN_REDE_CONCESSIONARIA, INPUT);
+    pinMode(PIN_NOBREAK_SAIDA, INPUT);
+    
+    // Ler estado inicial
+    // Ler estado inicial dos pinos
+    redeConcessionariaAnterior = digitalRead(PIN_REDE_CONCESSIONARIA) == HIGH;
+    nobreakSaidaAnterior = digitalRead(PIN_NOBREAK_SAIDA) == HIGH;
+    redeConcessionariaAtual = redeConcessionariaAnterior;
+    nobreakSaidaAtual = nobreakSaidaAnterior;
+    
+    Serial.println(F("[ENERGIA] Sensores inicializados:"));
+    Serial.print(F("  - Rede Concessionária: "));
+    Serial.println(redeConcessionariaAtual ? F("OK (5V)") : F("SEM ENERGIA (0V)"));
+    Serial.print(F("  - Nobreak Saída: "));
+    Serial.println(nobreakSaidaAtual ? F("OK (5V)") : F("SEM ENERGIA (0V)"));
+    Serial.println();
+
+    // Tentar carregar da EEPROM
+    configLoaded = loadConfigFromEEPROM();
+
+    if (!configLoaded) {
+        Serial.println(F("\n[AVISO] Nenhuma configuração válida encontrada."));
+        Serial.println(F("[INFO] Aplicando configuração padrão..."));
+        setDefaultConfig();
+    }
+
+    // Inicializar Ethernet
+    Serial.println(F("\n[INIT] Inicializando Ethernet..."));
+    
+    // Inicializar SPI (necessário para Ethernet Shield W5500)
+    Serial.println(F("[INFO] Inicializando SPI..."));
+    SPI.begin();
+    delay(500); // Aguardar inicialização do SPI
+    
+    byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xEE };
+    Serial.print(F("[INFO] MAC Address: "));
+    for (int i = 0; i < 6; i++) {
+        if (mac[i] < 0x10) Serial.print('0');
+        Serial.print(mac[i], HEX);
+        if (i < 5) Serial.print(':');
+    }
+    Serial.println();
+    
+    // Verificar link físico antes de tentar DHCP
+    Serial.println(F("[INFO] Verificando link físico..."));
+    delay(1000); // Aguardar inicialização do shield
+    
+    if (config.network.useDHCP) {
+        Serial.println(F("[DHCP] Tentando obter IP via DHCP..."));
+        Serial.println(F("[INFO] Timeout: 30 segundos"));
+        
+        // Tentar DHCP com timeout de 30 segundos
+        if (Ethernet.begin(mac, 30000) == 0) {
+            Serial.println(F("[ERRO] Falha ao obter IP via DHCP!"));
+            Serial.println(F("[INFO] Verificando link físico..."));
+            int linkStatus = Ethernet.linkStatus();
+            if (linkStatus == 0) {
+                Serial.println(F("[ERRO] Sem link físico detectado!"));
+                Serial.println(F("[INFO] Verifique o cabo Ethernet"));
+            } else {
+                Serial.print(F("[INFO] Link detectado: "));
+                Serial.print(linkStatus == 1 ? F("10Mbps") : F("100Mbps"));
+                Serial.println();
+                Serial.println(F("[INFO] Servidor DHCP pode não estar respondendo"));
+            }
+        } else {
+            Serial.print(F("[OK] IP obtido: "));
+            Serial.println(Ethernet.localIP());
+            Serial.print(F("[INFO] Gateway: "));
+            Serial.println(Ethernet.gatewayIP());
+            Serial.print(F("[INFO] Subnet: "));
+            Serial.println(Ethernet.subnetMask());
+        }
+    } else {
+        IPAddress ip(config.network.ip[0], config.network.ip[1], 
+                     config.network.ip[2], config.network.ip[3]);
+        IPAddress gateway(config.network.gateway[0], config.network.gateway[1],
+                          config.network.gateway[2], config.network.gateway[3]);
+        IPAddress subnet(config.network.subnet[0], config.network.subnet[1],
+                         config.network.subnet[2], config.network.subnet[3]);
+        IPAddress dns(config.network.dns[0], config.network.dns[1],
+                      config.network.dns[2], config.network.dns[3]);
+        
+        Ethernet.begin(mac, ip, dns, gateway, subnet);
+        Serial.print(F("[OK] IP estático configurado: "));
+        Serial.println(ip);
+    }
+    
+    // Iniciar servidor HTTP
+    server.begin();
+    Serial.print(F("[HTTP] Servidor iniciado na porta 80"));
+    Serial.print(F("\n[HTTP] Senha de acesso: "));
+    Serial.println(HTTP_PASSWORD);
+    
+    // Inicializar cliente NTP
+    Udp.begin(localPort);
+    Serial.println(F("[NTP] Cliente UDP inicializado"));
+    Serial.print(F("[NTP] Fuso horário: UTC"));
+    if (config.timezoneOffset >= 0) Serial.print('+');
+    Serial.println(config.timezoneOffset);
+    
+    // Tentar sincronizar NTP imediatamente
+    Serial.println(F("[NTP] Tentando sincronizar..."));
+    updateNTPTime();
+
+    updateDisplay();
+    showMenu();
+}
+
+void loop() {
+    if (Serial.available()) {
+        String input = readLine();
+        Serial.println(input);
+
+        if (input == "1") {
+            configureNetwork();
+            showMenu();
+        } else if (input == "2") {
+            configureContacts();
+            showMenu();
+        } else if (input == "3") {
+            configureAPI();
+            showMenu();
+        } else if (input == "4") {
+            configureHeartbeat();
+            showMenu();
+        } else if (input == "E" || input == "e") {
+            configureEmpresa();
+            showMenu();
+        } else if (input == "T" || input == "t") {
+            configureTimezone();
+            showMenu();
+        } else if (input == "5") {
+            printCurrentConfig();
+            showMenu();
+        } else if (input == "6") {
+            saveConfigToEEPROM();
+            updateDisplay();
+            showMenu();
+        } else if (input == "7") {
+            configLoaded = loadConfigFromEEPROM();
+            updateDisplay();
+            showMenu();
+        } else if (input == "8") {
+            setDefaultConfig();
+            Serial.println(F("\n[AVISO] Use opção [6] para salvar na EEPROM!"));
+            showMenu();
+        } else if (input == "9") {
+            listContacts();
+            showMenu();
+        } else if (input == "V" || input == "v") {
+            toggleViewMode();
+            showMenu();
+        } else if (input == "P" || input == "p") {
+            togglePresentationMode();
+            showMenu();
+        } else if (input == "R" || input == "r") {
+            factoryReset();
+            showMenu();
+        } else if (input == "0") {
+            Serial.println(F("\n[INFO] Saindo do menu de configuração..."));
+            if (configChanged && !configLoaded) {
+                Serial.println(F("[AVISO] Há mudanças não salvas!"));
+                Serial.println(F("[INFO] Use opção [6] para salvar."));
+            }
+        } else {
+            Serial.println(F("\n[ERRO] Opção inválida!"));
+            showMenu();
+        }
+
+        updateDisplay();
+    }
+    
+    // Atualiza display continuamente
+    if (presentationMode || viewMode) {
+        updateDisplay();
+    }
+    
+    // Atualizar tempo local
+    updateLocalTime();
+    
+    // Verificar status de rede periodicamente
+    if (millis() - lastNetworkCheck >= NETWORK_CHECK_INTERVAL) {
+        lastNetworkCheck = millis();
+        checkNetworkStatus();
+        
+        // Log no Serial
+        Serial.print(F("[NET] Status: "));
+        switch (networkStatus) {
+            case NET_DISCONNECTED:
+                Serial.println(F("Sem link físico"));
+                break;
+            case NET_NO_INTERNET:
+                Serial.println(F("Link OK, mas sem internet"));
+                break;
+            case NET_CONNECTED:
+                Serial.println(F("Link OK e internet OK"));
+                break;
+        }
+    }
+    
+    // Monitorar sensores de energia
+    lerSensoresEnergia();
+    processarMudancasEnergia();
+    
+    // Sincronizar NTP periodicamente (só se tiver internet)
+    if (millis() - lastNTPUpdate >= NTP_UPDATE_INTERVAL) {
+        lastNTPUpdate = millis();
+        if (hasInternet && Ethernet.localIP() != IPAddress(0, 0, 0, 0)) {
+            updateNTPTime();
+        }
+    }
+    
+    // Processar requisições HTTP
+    EthernetClient client = server.available();
+    if (client) {
+        Serial.println(F("\n[HTTP] Nova requisição recebida"));
+        handleHTTPRequest(client);
+        client.stop();
+    }
+
+    delay(100);
+}
